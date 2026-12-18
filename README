@@ -15,16 +15,19 @@ The popup menu of the applet shows:
  * "Players": a radio list with every player detected on the bus that
    allows switching the player to control.
 
-The preferences dialog offers three switches (disabled by default):
+The preferences dialog offers four switches:
 
  * Show what is playing on other players: list the current track of
-   every detected player in the selection submenu.
+   every detected player in the selection submenu (off by default).
  * Show album art for the current player: display the album art of the
-   current track in the "Now Playing" entry.
+   current track in the "Now Playing" entry (off by default).
  * Show album art for the other players: display the album art of each
-   player in the selection submenu.
+   player in the selection submenu (off by default).
+ * Grab multimedia keys for the selected player: capture XF86 media keys
+   on X11 while players are running and route them to the selected player
+   (on by default).
 
 The album art is read from the "mpris:artUrl" metadata published by
-the players. Local files are loaded directly, and remote artwork is
-downloaded with libsoup and cached under $XDG_CACHE_HOME/
-mate-multimedia-control/, so it is only downloaded once.
+the players. Local files and data: URIs are decoded directly, and remote
+artwork is downloaded with libsoup3 and cached as scaled PNG thumbnails
+under $XDG_CACHE_HOME/mate-multimedia-control/.

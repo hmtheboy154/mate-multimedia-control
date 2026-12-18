@@ -14,13 +14,23 @@ art in the menu, and a Preferences/About dialog.
 - **Stack:** C, GTK3, `libmate-panel-applet` (out-of-process applet, GtkPlug/
   XEmbed), `playerctl` 2.x (GObject MPRIS client), `libsoup3` (album art
   fetch), GSettings, and since 0.2-4: `libx11` + `libxi` (media keys).
-- **Layout:** everything lives in `src/` — `main.c` (applet, players, menus,
-  dialogs, media keys), `applet.h` (types), `art.c/h` (art download/cache),
-  `settings.c/h` (GSettings prefs), `org.mate.panel.applets.multimedia-control.gschema.xml`
-  (keys: `show-other-players`, `album-art-now-playing`, `album-art-other-players`).
-- **Build:** autotools (`./autogen.sh && ./configure && make`). `PKG_CHECK_MODULES`
-  for gtk3, playerctl, libsoup-3.0, and `x11 xi`. Never commit the regenerated
-  top-level `INSTALL` (pure autotools churn — `git checkout -- INSTALL`).
+- **Layout:** everything lives in `src/` — `main.c` (applet factory, panel
+  widgets/orientation/size, About dialog, manager signals), `applet.h`
+  (shared types/constants), `player-entry.c/h` (`McPlayerEntry` GObject,
+  metadata parsing, async MPRIS2 D-Bus commands), `menu.c/h` (popup menu and
+  in-place Players submenu updates), `media-keys.c/h` (X11/XI2 media keys
+  with Wayland guard), `art.c/h` (main-thread libsoup3 + worker-thread
+  decode/bounded PNG cache), `settings.c/h` (GSettings prefs),
+  `org.mate.panel.applets.multimedia-control.gschema.xml` (keys:
+  `show-other-players`, `album-art-now-playing`, `album-art-other-players`,
+  `grab-media-keys`).
+- **Build:** autotools (`./autogen.sh && make`, or `autoreconf -fiv &&
+  ./configure && make`). `AM_INIT_AUTOMAKE([foreign -Wall])` avoids
+  overwriting top-level `INSTALL`. `PKG_CHECK_MODULES` checks `glib-2.0`,
+  `gio-2.0`, `gdk-pixbuf-2.0`, `gtk+-3.0`, `libmatepanelapplet-4.0`,
+  `playerctl`, `libsoup-3.0`, and optional `gdk-x11-3.0 x11 xi`. The
+  `.mate-panel-applet` and `.service` files are generated at `make` time via
+  `sed` so `$(libexecdir)` expands reliably.
 - **Packaging:** `packaging/PKGBUILD` (Arch). pkgver 0.2, `pkgrel` bumped on
   every shipped change; `source=` pins an exact commit
   (`#commit=<full sha>`), `b2sums=SKIP`. Regenerate `packaging/.SRCINFO` with
@@ -41,23 +51,28 @@ art in the menu, and a Preferences/About dialog.
 - A `PlayerctlPlayerManager` emits `name-appeared` / `player-vanished`;
   each MPRIS bus name becomes a `McPlayerEntry` (GObject) cached in
   `applet->players`, holding its `PlayerctlPlayer` proxy, name, instance,
-  status, title, artist, art.
+  source, status, title, artist, art.
 - One entry is `applet->selected` (radio item in the Players submenu). All
-  button presses and media keys act on `selected->player`.
-- `player_entry_refresh_metadata()` fills title/artist/art; the "metadata"
-  and "playback-status" signals from playerctl trigger refreshes.
+  button presses and media keys send MPRIS2 Player methods asynchronously to
+  `selected` via `GDBusConnection`.
+- `mc_player_entry_update_from_variant()` parses the `GVariant` dict on the
+  "metadata" signal directly; `mc_player_entry_refresh_metadata()` uses the
+  GError-safe playerctl APIs for initial load.
 - The menu is built with the old GtkAction/panel XML scheme (deprecation
   warnings are normal; the panel API is GtkAction-era).
-- **Media keys (0.2-4):** `applet_media_keys_take()` sets XI2 passive grabs on
-  XF86Audio{Play,Pause,Stop,Next,Previous} (root window, masks
-  {0, LockMask, Mod2Mask, LockMask|Mod2Mask}, XIAllMasterDevices), a GDK filter
-  (`gdk_window_add_filter(NULL, ...)`) catches the `XI_KeyPress` GenericEvents
-  and forwards to `applet->selected` via playerctl. Grabs are process-global
-  and refcounted: first applet instance takes, last instance releases
-  (`applet_media_key_refs`, `applet_media_key_instances`). `MappingNotify`
-  (Keyboard) → release + re-take so keymap changes are survivable. X errors
-  around grab/ungrab are swallowed by a temporary tolerant handler + XFlush
-  (GDK's default handler would kill the process).
+- **Media keys (`src/media-keys.c`):** while at least one player is active
+  and `grab-media-keys` is true on an X11 display (`GDK_IS_X11_DISPLAY`),
+  `applet_media_keys_take_grabs()` enumerates all level-0 keycodes via
+  `GdkKeymap` for `XF86XK_Audio{Play,Pause,Stop,Next,Prev}` (capturing both
+  keyboards and Bluetooth AVRCP `KEY_PLAYCD`/`KEY_PLAY`), computes Lock /
+  NumLock / ScrollLock masks dynamically, and installs batched XI2 passive
+  grabs under GDK's synced error trap (`gdk_x11_display_error_trap_push`).
+  The GDK filter (`data = NULL`) only consumes matched media keycodes
+  (never freeing GDK's cookie and passing all other `XI_KeyPress` events to
+  GTK dialogs/menus) and ignores `XIKeyRepeat` for Play/Pause/Stop.
+  `GdkKeymap::keys-changed` refreshes grabs on keymap/XKB changes. Grabs are
+  released automatically when no players remain, `grab-media-keys` is
+  disabled, or the last applet instance exits.
 
 ## 3. Hard-won facts (do not relearn these the hard way)
 
@@ -179,11 +194,9 @@ improvements for in-process building". This applet is out-of-process, so on a
 Wayland panel it only exists under XWayland today.
 
 ### Implementation plan (ordered)
-1. **Graceful X11 guard (do early, trivial):** in `src/main.c`, make the whole
-   media-key block no-op when the GDK display is not X11
-   (`!GDK_IS_X11_DISPLAY (gdk_display_get_default ())` → skip take/release and
-   never call `gdk_x11_display_get_xdisplay()` with a NULL display). Same for
-   any future X11 touch.
+1. **Graceful X11 guard (done in 0.2-5):** `src/media-keys.c` wraps all X11
+   code in `#ifdef GDK_WINDOWING_X11` and checks `GDK_IS_X11_DISPLAY` before
+   touching any X11/GDK-X11 API.
 2. **Persist the selection:** add a `selected-player` (string, e.g.
    `chromium` or `chromium@instance`) key to the gschema; write it in
    `applet_select_player()` and the vanished-fallback; restore it at startup
