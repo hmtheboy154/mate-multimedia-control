@@ -98,6 +98,11 @@ multimedia_control_preferences_show (MultimediaControlApplet *applet)
 	                                   MC_SETTINGS_KEY_ART_OTHER_PLAYERS);
 	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 6);
 
+	button = preferences_check_button (_("Grab multimedia keys for the selected player"),
+	                                   applet->settings,
+	                                   MC_SETTINGS_KEY_GRAB_MEDIA_KEYS);
+	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 6);
+
 	gtk_widget_show_all (content);
 
 	applet->preferences_dialog = dialog;

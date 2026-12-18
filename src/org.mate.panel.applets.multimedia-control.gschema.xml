@@ -32,5 +32,10 @@
       <summary>Show album art for the other players</summary>
       <description>Show the album art of each player in the player selection submenu.</description>
     </key>
+    <key name="grab-media-keys" type="b">
+      <default>true</default>
+      <summary>Grab multimedia keys for the selected player</summary>
+      <description>Capture XF86 multimedia keys on X11 while players are running and route them to the player selected in the applet.</description>
+    </key>
   </schema>
 </schemalist>

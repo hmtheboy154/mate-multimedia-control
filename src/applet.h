@@ -40,6 +40,7 @@
 #define MC_SETTINGS_KEY_OTHER_PLAYERS "show-other-players"
 #define MC_SETTINGS_KEY_ART_NOW_PLAYING "album-art-now-playing"
 #define MC_SETTINGS_KEY_ART_OTHER_PLAYERS "album-art-other-players"
+#define MC_SETTINGS_KEY_GRAB_MEDIA_KEYS "grab-media-keys"
 
 /*
  * One discovered player and the metadata we cached from its signals.
@@ -60,6 +61,7 @@ typedef struct {
 	gboolean                 show_other_players;
 	gboolean                 art_now_playing;
 	gboolean                 art_other_players;
+	gboolean                 grab_media_keys;
 
 	GtkWidget               *prev_button;
 	GtkWidget               *play_button;

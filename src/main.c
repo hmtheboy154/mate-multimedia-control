@@ -20,14 +20,18 @@
 #include <glib/gstdio.h>
 #include <string.h>
 
-#include <gdk/gdkx.h>
-#include <X11/Xlib.h>
-#include <X11/extensions/XInput2.h>
-
 #include "../config.h"
 #include "applet.h"
 #include "art.h"
 #include "settings.h"
+
+#ifdef GDK_WINDOWING_X11
+#include <gdk/gdkx.h>
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <X11/XF86keysym.h>
+#include <X11/extensions/XInput2.h>
+#endif
 
 /*
  * Multimedia control applet.
@@ -56,8 +60,8 @@ static void applet_select_player        (MultimediaControlApplet *applet,
                                          McPlayerEntry           *entry);
 static void multimedia_control_about_show (GtkAction               *action,
                                            MultimediaControlApplet *applet);
-static void applet_media_keys_take      (MultimediaControlApplet *applet);
-static void applet_media_keys_release   (MultimediaControlApplet *applet);
+static void applet_media_keys_sync      (void);
+static void applet_media_keys_prioritize (MultimediaControlApplet *applet);
 
 static void
 preferences_activated (GtkAction               *action,
@@ -652,6 +656,7 @@ applet_select_player (MultimediaControlApplet *applet, McPlayerEntry *entry)
 		return;
 
 	applet->selected = entry;
+	applet_media_keys_prioritize (applet);
 
 	applet_update_buttons (applet);
 	applet_menu_refresh (applet);
@@ -772,6 +777,7 @@ applet_add_player (MultimediaControlApplet *applet,
 	}
 
 	applet_menu_players_rebuild (applet);
+	applet_media_keys_sync ();
 }
 
 static void
@@ -808,6 +814,7 @@ manager_player_vanished (PlayerctlPlayerManager  *manager,
 	applet_update_buttons (applet);
 	applet_menu_refresh (applet);
 	applet_menu_players_rebuild (applet);
+	applet_media_keys_sync ();
 }
 
 /*
@@ -815,65 +822,163 @@ manager_player_vanished (PlayerctlPlayerManager  *manager,
  *
  * The session daemon forwards the multimedia keys to the player that
  * appeared last, which is rarely the one the user chose to control.
- * So we take the keys over and forward them to the player selected in
- * the applet instead, with a passive grab of the XInput2 extension:
- * it lives beside the core grabs of the session daemon, and while it
- * is active the core delivery of the keys is suspended. When the
- * applet goes away, the keys fall back to the session daemon again.
+ * While at least one MPRIS player is present (and the preference is
+ * enabled), we take passive XInput2 grabs on X11 so core delivery to
+ * the session daemon is suspended and route the keys to the selected
+ * player. When no players remain or the applet goes away, the grabs
+ * are released so the session daemon receives keys again. On Wayland
+ * (or any non-X11 display) this is a no-op.
  */
+static GSList *applet_media_key_instances = NULL;
+
+#ifdef GDK_WINDOWING_X11
 typedef void (*McPlayerCommand) (PlayerctlPlayer *player, GError **error);
 
-static const struct {
-	const gchar     *key;
+typedef struct {
+	KeySym           keysym;
+	const gchar     *name;
 	McPlayerCommand  command;
-} applet_media_keys[] = {
-	{ "XF86AudioPlay",     playerctl_player_play_pause },
-	{ "XF86AudioPause",    playerctl_player_pause      },
-	{ "XF86AudioStop",     playerctl_player_stop       },
-	{ "XF86AudioNext",     playerctl_player_next       },
-	{ "XF86AudioPrevious", playerctl_player_previous   },
+	gboolean         ignore_repeat;
+} McMediaKeyDef;
+
+typedef struct {
+	KeyCode keycode;
+	guint   def_index;
+} McGrabbedKey;
+
+static const McMediaKeyDef applet_media_keys[] = {
+	{ XF86XK_AudioPlay,  "XF86AudioPlay",  playerctl_player_play_pause, TRUE  },
+	{ XF86XK_AudioPause, "XF86AudioPause", playerctl_player_pause,      TRUE  },
+	{ XF86XK_AudioStop,  "XF86AudioStop",  playerctl_player_stop,       TRUE  },
+	{ XF86XK_AudioNext,  "XF86AudioNext",  playerctl_player_next,       FALSE },
+	{ XF86XK_AudioPrev,  "XF86AudioPrev",  playerctl_player_previous,   FALSE },
 };
 
-static int  applet_xi_opcode      = -1;
-static gboolean applet_xi_ready   = FALSE;
-static gboolean applet_xi_filter  = FALSE;
-static KeyCode applet_xi_keys[G_N_ELEMENTS (applet_media_keys)];
-static GSList *applet_media_key_instances = NULL;
-static guint applet_media_key_refs = 0;
+static int      applet_xi_opcode           = -1;
+static gboolean applet_xi_checked          = FALSE;
+static gboolean applet_xi_ready            = FALSE;
+static gboolean applet_xi_active           = FALSE;
+static gulong   applet_keymap_handler_id   = 0;
+static GArray  *applet_xi_grabbed          = NULL; /* element: McGrabbedKey */
+static guint    applet_xi_masks[8];
+static guint    applet_xi_n_masks          = 0;
 
-/*
- * Swallow the errors of our grabs: the keys may be gone or taken by
- * another client at any time, and GDK would bring the applet down for
- * that.
- */
-static int
-applet_x_error_ignore (Display *display, XErrorEvent *error)
+static void applet_media_keys_take_grabs    (GdkDisplay *gdk_display);
+static void applet_media_keys_release_grabs (GdkDisplay *gdk_display);
+
+static guint
+applet_find_modifier_mask (Display *xdisplay, KeySym keysym)
 {
-	return 0;
+	XModifierKeymap *modmap;
+	KeyCode keycode;
+	guint mask = 0;
+	int mod, idx;
+
+	keycode = XKeysymToKeycode (xdisplay, keysym);
+	if (keycode == 0)
+		return 0;
+
+	modmap = XGetModifierMapping (xdisplay);
+	if (modmap == NULL)
+		return 0;
+
+	for (mod = 0; mod < 8 && mask == 0; mod++) {
+		for (idx = 0; idx < modmap->max_keypermod; idx++) {
+			if (modmap->modifiermap[mod * modmap->max_keypermod + idx] == keycode) {
+				mask = (guint) (1U << mod);
+				break;
+			}
+		}
+	}
+
+	XFreeModifiermap (modmap);
+	return mask;
 }
 
 static void
-applet_media_key_forward (MultimediaControlApplet *applet,
-                          KeyCode                  keycode)
+applet_compute_ignored_masks (Display *xdisplay)
+{
+	guint lock_masks[3];
+	guint n_locks = 0;
+	guint num_mask, scroll_mask;
+	guint combo, bit;
+
+	lock_masks[n_locks++] = LockMask;
+
+	num_mask = applet_find_modifier_mask (xdisplay, XK_Num_Lock);
+	if (num_mask != 0 && num_mask != LockMask)
+		lock_masks[n_locks++] = num_mask;
+
+	scroll_mask = applet_find_modifier_mask (xdisplay, XK_Scroll_Lock);
+	if (scroll_mask != 0 && scroll_mask != LockMask && scroll_mask != num_mask)
+		lock_masks[n_locks++] = scroll_mask;
+
+	applet_xi_n_masks = 0;
+	for (combo = 0; combo < (1U << n_locks); combo++) {
+		guint m = 0;
+
+		for (bit = 0; bit < n_locks; bit++) {
+			if (combo & (1U << bit))
+				m |= lock_masks[bit];
+		}
+		applet_xi_masks[applet_xi_n_masks++] = m;
+	}
+}
+
+static MultimediaControlApplet *
+applet_media_keys_target (void)
+{
+	GSList *l;
+
+	for (l = applet_media_key_instances; l != NULL; l = l->next) {
+		MultimediaControlApplet *inst = l->data;
+
+		if (inst->grab_media_keys &&
+		    inst->selected != NULL &&
+		    inst->selected->player != NULL)
+			return inst;
+	}
+
+	return NULL;
+}
+
+static gboolean
+applet_media_key_find (KeyCode keycode, guint *def_index_out)
 {
 	guint i;
 
-	if (applet->selected == NULL || applet->selected->player == NULL)
-		return;
+	if (applet_xi_grabbed == NULL || keycode == 0)
+		return FALSE;
 
-	for (i = 0; i < G_N_ELEMENTS (applet_media_keys); i++) {
-		GError *error = NULL;
+	for (i = 0; i < applet_xi_grabbed->len; i++) {
+		McGrabbedKey *k = &g_array_index (applet_xi_grabbed, McGrabbedKey, i);
 
-		if (applet_xi_keys[i] != keycode)
-			continue;
-
-		applet_media_keys[i].command (applet->selected->player, &error);
-		if (error != NULL) {
-			g_warning ("Could not send '%s' to the player: %s",
-			           applet_media_keys[i].key, error->message);
-			g_error_free (error);
+		if (k->keycode == keycode) {
+			if (def_index_out != NULL)
+				*def_index_out = k->def_index;
+			return TRUE;
 		}
+	}
+
+	return FALSE;
+}
+
+static void
+applet_media_key_dispatch (guint def_index)
+{
+	MultimediaControlApplet *applet;
+	const McMediaKeyDef *def = &applet_media_keys[def_index];
+	GError *error = NULL;
+
+	applet = applet_media_keys_target ();
+	if (applet == NULL)
 		return;
+
+	def->command (applet->selected->player, &error);
+	if (error != NULL) {
+		g_warning ("Could not send '%s' to the player: %s",
+		           def->name, error->message);
+		g_clear_error (&error);
 	}
 }
 
@@ -882,150 +987,262 @@ applet_media_key_filter (GdkXEvent *gxevent,
                          GdkEvent  *event,
                          gpointer   data)
 {
-	MultimediaControlApplet *applet = (applet_media_key_instances != NULL) ?
-	                                   applet_media_key_instances->data : NULL;
-	Display *display;
+	GdkDisplay *gdk_display;
+	Display *xdisplay;
 	XEvent *xevent = (XEvent *) gxevent;
+	XIDeviceEvent *device_event;
+	gboolean fetched = FALSE;
+	guint def_index = 0;
+	gboolean matched;
 
-	if (applet == NULL)
-		return GDK_FILTER_CONTINUE;
+	(void) event;
+	(void) data;
 
-	display = gdk_x11_display_get_xdisplay (gdk_display_get_default ());
-
-	if (xevent->type == MappingNotify &&
-	    xevent->xmapping.request == MappingKeyboard) {
-		/*
-		 * The keyboard map changed; take the keys again, with
-		 * the keycodes of the new map.
-		 */
-		applet_media_keys_release (applet);
-		applet_media_keys_take (applet);
-		return GDK_FILTER_CONTINUE;
-	}
-
-	if (!applet_xi_ready ||
+	if (!applet_xi_active ||
+	    !applet_xi_ready ||
 	    xevent->type != GenericEvent ||
-	    xevent->xgeneric.extension != applet_xi_opcode)
+	    xevent->xgeneric.extension != applet_xi_opcode ||
+	    xevent->xcookie.evtype != XI_KeyPress)
 		return GDK_FILTER_CONTINUE;
 
-	if (xevent->xcookie.evtype == XI_KeyPress) {
-		XIDeviceEvent *device_event;
+	gdk_display = gdk_display_get_default ();
+	if (gdk_display == NULL || !GDK_IS_X11_DISPLAY (gdk_display))
+		return GDK_FILTER_CONTINUE;
 
-		XGetEventData (display, &xevent->xcookie);
-		device_event = (XIDeviceEvent *) xevent->xcookie.data;
-		if (device_event != NULL)
-			applet_media_key_forward (applet, (KeyCode) device_event->detail);
-		XFreeEventData (display, &xevent->xcookie);
+	xdisplay = gdk_x11_display_get_xdisplay (gdk_display);
 
-		return GDK_FILTER_REMOVE;
+	/*
+	 * GDK3 already calls XGetEventData() before dispatching filters
+	 * and XFreeEventData() afterward. Only fetch/free if data is NULL
+	 * so we never free GDK's cookie out from under it.
+	 */
+	if (xevent->xcookie.data == NULL)
+		fetched = XGetEventData (xdisplay, &xevent->xcookie);
+
+	device_event = (XIDeviceEvent *) xevent->xcookie.data;
+	matched = (device_event != NULL) &&
+	          applet_media_key_find ((KeyCode) device_event->detail, &def_index);
+
+	if (matched) {
+		const McMediaKeyDef *def = &applet_media_keys[def_index];
+
+		if (!(def->ignore_repeat && (device_event->flags & XIKeyRepeat)))
+			applet_media_key_dispatch (def_index);
 	}
 
-	return GDK_FILTER_CONTINUE;
+	if (fetched)
+		XFreeEventData (xdisplay, &xevent->xcookie);
+
+	/*
+	 * Only swallow events for our grabbed media keycodes; let all
+	 * other XI_KeyPress events reach GTK dialogs and menus normally.
+	 */
+	return matched ? GDK_FILTER_REMOVE : GDK_FILTER_CONTINUE;
 }
 
 static void
-applet_media_keys_release (MultimediaControlApplet *applet)
+applet_keymap_changed (GdkKeymap *keymap, gpointer user_data)
 {
-	Display *display;
+	GdkDisplay *gdk_display;
+
+	(void) keymap;
+	(void) user_data;
+
+	if (!applet_xi_active)
+		return;
+
+	gdk_display = gdk_display_get_default ();
+	if (gdk_display == NULL || !GDK_IS_X11_DISPLAY (gdk_display))
+		return;
+
+	applet_media_keys_release_grabs (gdk_display);
+	applet_media_keys_take_grabs (gdk_display);
+}
+
+static void
+applet_media_keys_release_grabs (GdkDisplay *gdk_display)
+{
+	Display *xdisplay;
 	Window root;
-	static const guint masks[] = { 0, LockMask, Mod2Mask, LockMask | Mod2Mask };
-	XErrorHandler handler;
+	XIGrabModifiers modifiers[8];
 	guint i, j;
+
+	if (!applet_xi_ready || applet_xi_grabbed == NULL)
+		return;
+
+	xdisplay = gdk_x11_display_get_xdisplay (gdk_display);
+	root = gdk_x11_window_get_xid (gdk_get_default_root_window ());
+
+	for (j = 0; j < applet_xi_n_masks; j++) {
+		modifiers[j].modifiers = applet_xi_masks[j];
+		modifiers[j].status = 0;
+	}
+
+	gdk_x11_display_error_trap_push (gdk_display);
+
+	for (i = 0; i < applet_xi_grabbed->len; i++) {
+		McGrabbedKey *k = &g_array_index (applet_xi_grabbed, McGrabbedKey, i);
+
+		if (applet_xi_n_masks > 0)
+			XIUngrabKeycode (xdisplay, XIAllMasterDevices, k->keycode,
+			                 root, (int) applet_xi_n_masks, modifiers);
+	}
+
+	gdk_x11_display_error_trap_pop_ignored (gdk_display);
+
+	g_array_set_size (applet_xi_grabbed, 0);
+}
+
+static void
+applet_media_keys_take_grabs (GdkDisplay *gdk_display)
+{
+	Display *xdisplay;
+	Window root;
+	GdkKeymap *keymap;
+	unsigned char bits[XIMaskLen (XI_KeyPress)];
+	XIEventMask mask;
+	XIGrabModifiers modifiers[8];
+	guint i, j;
+
+	xdisplay = gdk_x11_display_get_xdisplay (gdk_display);
+
+	if (!applet_xi_checked) {
+		int event, error;
+		int major = 2, minor = 2;
+
+		applet_xi_checked = TRUE;
+		if (XQueryExtension (xdisplay, "XInputExtension",
+		                     &applet_xi_opcode, &event, &error) &&
+		    XIQueryVersion (xdisplay, &major, &minor) == Success)
+			applet_xi_ready = TRUE;
+	}
 
 	if (!applet_xi_ready)
 		return;
 
-	display = gdk_x11_display_get_xdisplay (gdk_display_get_default ());
-	root = gdk_x11_window_get_xid (gdk_get_default_root_window ());
+	if (applet_xi_grabbed == NULL)
+		applet_xi_grabbed = g_array_new (FALSE, FALSE, sizeof (McGrabbedKey));
+	else
+		g_array_set_size (applet_xi_grabbed, 0);
 
-	handler = XSetErrorHandler (applet_x_error_ignore);
+	applet_compute_ignored_masks (xdisplay);
+
+	memset (bits, 0, sizeof (bits));
+	XISetMask (bits, XI_KeyPress);
+	mask.deviceid = XIAllMasterDevices;
+	mask.mask_len = sizeof (bits);
+	mask.mask = bits;
+
+	root = gdk_x11_window_get_xid (gdk_get_default_root_window ());
+	keymap = gdk_keymap_get_for_display (gdk_display);
+
+	gdk_x11_display_error_trap_push (gdk_display);
 
 	for (i = 0; i < G_N_ELEMENTS (applet_media_keys); i++) {
-		if (applet_xi_keys[i] == 0)
+		GdkKeymapKey *keys = NULL;
+		gint n_keys = 0;
+		gint k;
+
+		if (!gdk_keymap_get_entries_for_keyval (keymap,
+		                                        (guint) applet_media_keys[i].keysym,
+		                                        &keys, &n_keys))
 			continue;
 
-		for (j = 0; j < G_N_ELEMENTS (masks); j++) {
-			XIGrabModifiers modifiers;
+		for (k = 0; k < n_keys; k++) {
+			KeyCode keycode;
+			McGrabbedKey entry;
 
-			modifiers.modifiers = masks[j];
-			modifiers.status = 0;
+			/*
+			 * Only grab level-0 keycodes so shifted aliases
+			 * (e.g. Shift+AudioPlay -> AudioPause on evdev)
+			 * do not collide with the primary keycode, while
+			 * capturing all distinct physical keycodes such
+			 * as Bluetooth AVRCP KEY_PLAYCD / KEY_PLAY.
+			 */
+			if (keys[k].level != 0)
+				continue;
 
-			XIUngrabKeycode (display, XIAllMasterDevices, applet_xi_keys[i],
-			                 root, 1, &modifiers);
+			keycode = (KeyCode) keys[k].keycode;
+			if (keycode == 0 || applet_media_key_find (keycode, NULL))
+				continue;
+
+			for (j = 0; j < applet_xi_n_masks; j++) {
+				modifiers[j].modifiers = applet_xi_masks[j];
+				modifiers[j].status = 0;
+			}
+
+			XIGrabKeycode (xdisplay, XIAllMasterDevices, keycode, root,
+			               XIGrabModeAsync, XIGrabModeAsync, FALSE,
+			               &mask, (int) applet_xi_n_masks, modifiers);
+
+			entry.keycode = keycode;
+			entry.def_index = i;
+			g_array_append_val (applet_xi_grabbed, entry);
 		}
 
-		applet_xi_keys[i] = 0;
+		g_free (keys);
 	}
 
-	XFlush (display);
-	XSetErrorHandler (handler);
+	gdk_x11_display_error_trap_pop_ignored (gdk_display);
+}
+#endif /* GDK_WINDOWING_X11 */
+
+static void
+applet_media_keys_prioritize (MultimediaControlApplet *applet)
+{
+	if (g_slist_find (applet_media_key_instances, applet) != NULL) {
+		applet_media_key_instances = g_slist_remove (applet_media_key_instances,
+		                                             applet);
+		applet_media_key_instances = g_slist_prepend (applet_media_key_instances,
+		                                              applet);
+	}
 }
 
 static void
-applet_media_keys_take (MultimediaControlApplet *applet)
+applet_media_keys_sync (void)
 {
-	Display *display;
-	Window root;
-	static const guint masks[] = { 0, LockMask, Mod2Mask, LockMask | Mod2Mask };
-	XErrorHandler handler;
-	guint i, j;
+#ifdef GDK_WINDOWING_X11
+	GdkDisplay *gdk_display;
+	GdkKeymap *keymap;
+	gboolean want_grabs = FALSE;
+	GSList *l;
 
-	display = gdk_x11_display_get_xdisplay (gdk_display_get_default ());
+	gdk_display = gdk_display_get_default ();
+	if (gdk_display == NULL || !GDK_IS_X11_DISPLAY (gdk_display))
+		return;
 
-	if (!applet_xi_ready) {
-		int event, error;
-		int major = 2, minor = 2;
+	for (l = applet_media_key_instances; l != NULL; l = l->next) {
+		MultimediaControlApplet *inst = l->data;
 
-		if (XQueryExtension (display, "XInputExtension",
-		                     &applet_xi_opcode, &event, &error) &&
-		    XIQueryVersion (display, &major, &minor) == Success)
-			applet_xi_ready = TRUE;
-		else
-			return;
-	}
-
-	root = gdk_x11_window_get_xid (gdk_get_default_root_window ());
-	handler = XSetErrorHandler (applet_x_error_ignore);
-
-	for (i = 0; i < G_N_ELEMENTS (applet_media_keys); i++) {
-		KeyCode keycode;
-		unsigned char bits[XIMaskLen (XI_KeyPress)];
-		XIEventMask mask;
-
-		applet_xi_keys[i] = 0;
-
-		keycode = XKeysymToKeycode (display,
-		                            XStringToKeysym (applet_media_keys[i].key));
-		if (keycode == 0)
-			continue;
-
-		memset (bits, 0, sizeof (bits));
-		XISetMask (bits, XI_KeyPress);
-		mask.deviceid = XIAllMasterDevices;
-		mask.mask_len = sizeof (bits);
-		mask.mask = bits;
-
-		for (j = 0; j < G_N_ELEMENTS (masks); j++) {
-			XIGrabModifiers modifiers;
-
-			modifiers.modifiers = masks[j];
-			modifiers.status = 0;
-
-			XIGrabKeycode (display, XIAllMasterDevices, keycode, root,
-			               XIGrabModeAsync, XIGrabModeAsync, FALSE,
-			               &mask, 1, &modifiers);
+		if (inst->grab_media_keys && inst->players != NULL) {
+			want_grabs = TRUE;
+			break;
 		}
-
-		applet_xi_keys[i] = keycode;
 	}
 
-	XFlush (display);
-	XSetErrorHandler (handler);
-
-	if (!applet_xi_filter) {
-		gdk_window_add_filter (NULL, applet_media_key_filter, applet);
-		applet_xi_filter = TRUE;
+	if (want_grabs && !applet_xi_active) {
+		applet_media_keys_take_grabs (gdk_display);
+		if (applet_xi_ready) {
+			gdk_window_add_filter (NULL, applet_media_key_filter, NULL);
+			keymap = gdk_keymap_get_for_display (gdk_display);
+			applet_keymap_handler_id = g_signal_connect (
+					keymap, "keys-changed",
+					G_CALLBACK (applet_keymap_changed), NULL);
+			applet_xi_active = TRUE;
+		}
 	}
+	else if (!want_grabs && applet_xi_active) {
+		applet_media_keys_release_grabs (gdk_display);
+		gdk_window_remove_filter (NULL, applet_media_key_filter, NULL);
+		if (applet_keymap_handler_id != 0) {
+			keymap = gdk_keymap_get_for_display (gdk_display);
+			g_signal_handler_disconnect (keymap, applet_keymap_handler_id);
+			applet_keymap_handler_id = 0;
+		}
+		g_clear_pointer (&applet_xi_grabbed, g_array_unref);
+		applet_xi_active = FALSE;
+	}
+#endif /* GDK_WINDOWING_X11 */
 }
 
 /*
@@ -1082,9 +1299,11 @@ applet_settings_changed (GSettings               *settings,
 	applet->show_other_players = g_settings_get_boolean (settings, MC_SETTINGS_KEY_OTHER_PLAYERS);
 	applet->art_now_playing = g_settings_get_boolean (settings, MC_SETTINGS_KEY_ART_NOW_PLAYING);
 	applet->art_other_players = g_settings_get_boolean (settings, MC_SETTINGS_KEY_ART_OTHER_PLAYERS);
+	applet->grab_media_keys = g_settings_get_boolean (settings, MC_SETTINGS_KEY_GRAB_MEDIA_KEYS);
 
 	applet_menu_refresh (applet);
 	applet_menu_players_rebuild (applet);
+	applet_media_keys_sync ();
 }
 
 static void
@@ -1241,17 +1460,12 @@ applet_destroy (MatePanelApplet         *applet_widget,
 	g_assert (applet != NULL);
 
 	/*
-	 * Give the multimedia keys of the session back.
+	 * Give the multimedia keys of the session back if this was the
+	 * last instance requiring them.
 	 */
 	applet_media_key_instances = g_slist_remove (applet_media_key_instances,
 	                                             applet);
-	if (applet_media_key_refs > 0 && --applet_media_key_refs == 0) {
-		applet_media_keys_release (applet);
-		if (applet_xi_filter) {
-			gdk_window_remove_filter (NULL, applet_media_key_filter, applet);
-			applet_xi_filter = FALSE;
-		}
-	}
+	applet_media_keys_sync ();
 
 	/*
 	 * Close the preferences and about dialogs if they are open.
@@ -1395,14 +1609,12 @@ multimedia_control_applet_factory (MatePanelApplet *applet_widget,
 	applet_setup_menu (applet);
 
 	/*
-	 * Take over the multimedia keys of the session. The grabs are
-	 * owned by the whole process, so the first applet takes them
-	 * and the last one gives them back.
+	 * Register this instance for multimedia key routing; grabs are
+	 * acquired dynamically once at least one player is active.
 	 */
 	applet_media_key_instances = g_slist_prepend (applet_media_key_instances,
 	                                              applet);
-	if (applet_media_key_refs++ == 0)
-		applet_media_keys_take (applet);
+	applet_media_keys_sync ();
 
 	g_signal_connect (G_OBJECT (applet_widget), "destroy",
 	                  G_CALLBACK (applet_destroy), (gpointer) applet);
