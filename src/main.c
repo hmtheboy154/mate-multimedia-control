@@ -90,6 +90,7 @@ struct _McPlayerEntry {
 	gint64                   art_mtime;
 	GdkPixbuf               *art;
 	GCancellable            *art_cancel;
+	guint                    art_generation;
 	gboolean                 art_failed;
 };
 
@@ -220,29 +221,64 @@ applet_now_playing_text (MultimediaControlApplet *applet)
 }
 
 static void
+mc_player_entry_cancel_art (McPlayerEntry *entry)
+{
+	entry->art_generation++;
+
+	if (entry->art_cancel != NULL) {
+		g_cancellable_cancel (entry->art_cancel);
+		g_clear_object (&entry->art_cancel);
+	}
+}
+
+static void
+mc_player_entry_detach (McPlayerEntry *entry)
+{
+	mc_player_entry_cancel_art (entry);
+
+	if (entry->player != NULL) {
+		g_signal_handlers_disconnect_by_data (G_OBJECT (entry->player),
+		                                      entry);
+		g_clear_object (&entry->player);
+	}
+
+	entry->applet = NULL;
+}
+
+static void
 art_loaded (GObject      *source_object,
             GAsyncResult *result,
             gpointer      user_data)
 {
 	McPlayerEntry *entry = MC_PLAYER_ENTRY (source_object);
+	guint generation = GPOINTER_TO_UINT (user_data);
 	GdkPixbuf *pixbuf;
 	GError *error = NULL;
 
-	if (g_cancellable_is_cancelled (entry->art_cancel))
-		return;
-
 	pixbuf = multimedia_art_get_finish (result, &error);
+
+	/*
+	 * Discard results if the entry was detached or its art URL
+	 * changed while the load was in flight.
+	 */
+	if (entry->applet == NULL || generation != entry->art_generation) {
+		g_clear_object (&pixbuf);
+		g_clear_error (&error);
+		return;
+	}
+
+	g_clear_object (&entry->art_cancel);
+
 	if (pixbuf == NULL) {
 		if (error != NULL) {
 			g_debug ("Could not load artwork: %s", error->message);
-			g_error_free (error);
+			g_clear_error (&error);
 		}
 		entry->art_failed = TRUE;
 		return;
 	}
 
-	if (entry->art != NULL)
-		g_object_unref (entry->art);
+	g_clear_object (&entry->art);
 	entry->art = pixbuf;
 
 	applet_menu_refresh (entry->applet);
@@ -252,14 +288,17 @@ art_loaded (GObject      *source_object,
 static void
 entry_request_art (McPlayerEntry *entry)
 {
-	if (entry->art_url == NULL ||
+	if (entry->applet == NULL ||
+	    entry->art_url == NULL ||
 	    entry->art != NULL ||
 	    entry->art_failed ||
-	    g_cancellable_is_cancelled (entry->art_cancel))
+	    entry->art_cancel != NULL)
 		return;
 
+	entry->art_cancel = g_cancellable_new ();
 	multimedia_art_get_async (entry, entry->art_url, MC_ART_SIZE,
-	                          entry->art_cancel, art_loaded, NULL);
+	                          entry->art_cancel, art_loaded,
+	                          GUINT_TO_POINTER (entry->art_generation));
 }
 
 static void
@@ -282,6 +321,7 @@ player_entry_apply_metadata (McPlayerEntry *entry,
 	               art_mtime != entry->art_mtime);
 
 	if (art_changed) {
+		mc_player_entry_cancel_art (entry);
 		g_free (entry->art_url);
 		entry->art_url = art_url;
 		entry->art_mtime = art_mtime;
@@ -399,18 +439,7 @@ mc_player_entry_dispose (GObject *object)
 {
 	McPlayerEntry *entry = MC_PLAYER_ENTRY (object);
 
-	if (entry->art_cancel != NULL) {
-		g_cancellable_cancel (entry->art_cancel);
-		g_object_unref (entry->art_cancel);
-		entry->art_cancel = NULL;
-	}
-
-	if (entry->player != NULL) {
-		g_signal_handlers_disconnect_by_data (G_OBJECT (entry->player),
-		                                      entry);
-		g_object_unref (entry->player);
-		entry->player = NULL;
-	}
+	mc_player_entry_detach (entry);
 
 	G_OBJECT_CLASS (mc_player_entry_parent_class)->dispose (object);
 }
@@ -444,7 +473,7 @@ mc_player_entry_class_init (McPlayerEntryClass *klass)
 static void
 mc_player_entry_init (McPlayerEntry *entry)
 {
-	entry->art_cancel = g_cancellable_new ();
+	(void) entry;
 }
 
 /*
@@ -636,6 +665,9 @@ player_playback_status (PlayerctlPlayer          *player,
                         PlayerctlPlaybackStatus   playback_status,
                         McPlayerEntry            *entry)
 {
+	if (entry->applet == NULL)
+		return;
+
 	entry->status = playback_status;
 
 	if (entry == entry->applet->selected)
@@ -647,6 +679,9 @@ player_metadata (PlayerctlPlayer *player,
                  GVariant        *metadata,
                  McPlayerEntry   *entry)
 {
+	if (entry->applet == NULL)
+		return;
+
 	if (metadata != NULL && g_variant_is_of_type (metadata, G_VARIANT_TYPE_VARDICT))
 		player_entry_update_from_variant (entry, metadata);
 	else
@@ -767,6 +802,7 @@ manager_player_vanished (PlayerctlPlayerManager  *manager,
 		applet->selected = (applet->players != NULL) ? applet->players->data : NULL;
 	}
 
+	mc_player_entry_detach (entry);
 	g_object_unref (entry);
 
 	applet_update_buttons (applet);
@@ -1226,8 +1262,12 @@ applet_destroy (MatePanelApplet         *applet_widget,
 		gtk_widget_destroy (applet->about_dialog);
 
 	/*
-	 * Cancel the pending artwork loads before freeing anything.
+	 * Detach every entry before freeing the applet so in-flight
+	 * GTasks (which hold a ref on McPlayerEntry) cannot dereference
+	 * the freed applet struct on completion.
 	 */
+	for (GList *l = applet->players; l != NULL; l = l->next)
+		mc_player_entry_detach (MC_PLAYER_ENTRY (l->data));
 	g_list_free_full (applet->players, g_object_unref);
 	applet->players = NULL;
 	applet->selected = NULL;
