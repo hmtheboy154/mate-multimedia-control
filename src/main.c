@@ -53,15 +53,18 @@ static const char applet_menu_xml[] =
 	"<menuitem name='PreferencesItem' action='Preferences'/>"
 	"<menuitem name='AboutItem' action='About'/>";
 
-static void applet_update_buttons       (MultimediaControlApplet *applet);
-static void applet_menu_refresh         (MultimediaControlApplet *applet);
-static void applet_menu_players_rebuild (MultimediaControlApplet *applet);
-static void applet_select_player        (MultimediaControlApplet *applet,
-                                         McPlayerEntry           *entry);
+static void applet_update_buttons        (MultimediaControlApplet *applet);
+static void applet_menu_refresh          (MultimediaControlApplet *applet);
+static void applet_menu_players_refresh  (MultimediaControlApplet *applet);
+static void applet_menu_players_rebuild  (MultimediaControlApplet *applet);
+static void applet_select_player         (MultimediaControlApplet *applet,
+                                          McPlayerEntry           *entry);
 static void multimedia_control_about_show (GtkAction               *action,
                                            MultimediaControlApplet *applet);
-static void applet_media_keys_sync      (void);
+static void applet_media_keys_sync       (void);
 static void applet_media_keys_prioritize (MultimediaControlApplet *applet);
+static void player_entry_send_command    (McPlayerEntry           *entry,
+                                          const gchar             *method);
 
 static void
 preferences_activated (GtkAction               *action,
@@ -87,6 +90,7 @@ struct _McPlayerEntry {
 	MultimediaControlApplet *applet;
 	gchar                   *name;
 	gchar                   *instance;
+	PlayerctlSource          source;
 	PlayerctlPlaybackStatus  status;
 	gchar                   *title;
 	gchar                   *artist;
@@ -96,6 +100,11 @@ struct _McPlayerEntry {
 	GCancellable            *art_cancel;
 	guint                    art_generation;
 	gboolean                 art_failed;
+
+	/* Weak pointers to this entry's current Players submenu widgets */
+	GtkWidget               *menu_item;
+	GtkWidget               *menu_image;
+	GtkWidget               *menu_label;
 };
 
 G_DEFINE_TYPE (McPlayerEntry, mc_player_entry, G_TYPE_OBJECT);
@@ -236,9 +245,30 @@ mc_player_entry_cancel_art (McPlayerEntry *entry)
 }
 
 static void
+mc_player_entry_clear_menu_refs (McPlayerEntry *entry)
+{
+	if (entry->menu_item != NULL) {
+		g_object_remove_weak_pointer (G_OBJECT (entry->menu_item),
+		                              (gpointer *) &entry->menu_item);
+		entry->menu_item = NULL;
+	}
+	if (entry->menu_image != NULL) {
+		g_object_remove_weak_pointer (G_OBJECT (entry->menu_image),
+		                              (gpointer *) &entry->menu_image);
+		entry->menu_image = NULL;
+	}
+	if (entry->menu_label != NULL) {
+		g_object_remove_weak_pointer (G_OBJECT (entry->menu_label),
+		                              (gpointer *) &entry->menu_label);
+		entry->menu_label = NULL;
+	}
+}
+
+static void
 mc_player_entry_detach (McPlayerEntry *entry)
 {
 	mc_player_entry_cancel_art (entry);
+	mc_player_entry_clear_menu_refs (entry);
 
 	if (entry->player != NULL) {
 		g_signal_handlers_disconnect_by_data (G_OBJECT (entry->player),
@@ -247,6 +277,105 @@ mc_player_entry_detach (McPlayerEntry *entry)
 	}
 
 	entry->applet = NULL;
+}
+
+typedef struct {
+	gchar *bus_name;
+	gchar *method;
+} McDbusCmd;
+
+static void
+mc_dbus_cmd_free (McDbusCmd *cmd)
+{
+	g_free (cmd->bus_name);
+	g_free (cmd->method);
+	g_free (cmd);
+}
+
+static void
+mpris_call_done (GObject      *source,
+                 GAsyncResult *result,
+                 gpointer      user_data)
+{
+	McDbusCmd *cmd = user_data;
+	GError *error = NULL;
+	GVariant *reply;
+
+	reply = g_dbus_connection_call_finish (G_DBUS_CONNECTION (source),
+	                                       result, &error);
+	if (reply != NULL) {
+		g_variant_unref (reply);
+	}
+	else if (error != NULL) {
+		g_warning ("Could not send '%s' to '%s': %s",
+		           cmd->method, cmd->bus_name, error->message);
+		g_clear_error (&error);
+	}
+
+	mc_dbus_cmd_free (cmd);
+}
+
+static void
+mpris_bus_ready (GObject      *source,
+                 GAsyncResult *result,
+                 gpointer      user_data)
+{
+	McDbusCmd *cmd = user_data;
+	GDBusConnection *conn;
+	GError *error = NULL;
+
+	(void) source;
+
+	conn = g_bus_get_finish (result, &error);
+	if (conn == NULL) {
+		g_warning ("Could not reach D-Bus for '%s': %s",
+		           cmd->method, error != NULL ? error->message : "unknown error");
+		g_clear_error (&error);
+		mc_dbus_cmd_free (cmd);
+		return;
+	}
+
+	g_dbus_connection_call (conn,
+	                        cmd->bus_name,
+	                        "/org/mpris/MediaPlayer2",
+	                        "org.mpris.MediaPlayer2.Player",
+	                        cmd->method,
+	                        NULL, NULL,
+	                        G_DBUS_CALL_FLAGS_NONE,
+	                        5000,
+	                        NULL,
+	                        mpris_call_done,
+	                        cmd);
+	g_object_unref (conn);
+}
+
+/*
+ * Send an MPRIS2 Player method asynchronously so a stalled or slow
+ * media player can never freeze the panel applet UI.
+ */
+static void
+player_entry_send_command (McPlayerEntry *entry, const gchar *method)
+{
+	GBusType bus_type;
+	const gchar *target;
+	McDbusCmd *cmd;
+
+	if (entry == NULL || method == NULL)
+		return;
+
+	target = (entry->instance != NULL && *entry->instance != '\0') ?
+	         entry->instance : entry->name;
+	if (target == NULL || *target == '\0')
+		return;
+
+	bus_type = (entry->source == PLAYERCTL_SOURCE_DBUS_SYSTEM) ?
+	           G_BUS_TYPE_SYSTEM : G_BUS_TYPE_SESSION;
+
+	cmd = g_new0 (McDbusCmd, 1);
+	cmd->bus_name = g_strdup_printf ("org.mpris.MediaPlayer2.%s", target);
+	cmd->method = g_strdup (method);
+
+	g_bus_get (bus_type, NULL, mpris_bus_ready, cmd);
 }
 
 static void
@@ -286,7 +415,7 @@ art_loaded (GObject      *source_object,
 	entry->art = pixbuf;
 
 	applet_menu_refresh (entry->applet);
-	applet_menu_players_rebuild (entry->applet);
+	applet_menu_players_refresh (entry->applet);
 }
 
 static void
@@ -481,34 +610,120 @@ mc_player_entry_init (McPlayerEntry *entry)
 }
 
 /*
+ * Display name for a player in menus and tooltips. Keeps the plain
+ * player name unless multiple tracked instances share the same name
+ * (e.g. multiple chromium/kdeconnect instances), in which case the
+ * instance suffix is appended to disambiguate them.
+ */
+static gchar *
+applet_entry_display_name (MultimediaControlApplet *applet,
+                           McPlayerEntry           *entry)
+{
+	GList *l;
+	guint same_name = 0;
+
+	if (entry == NULL)
+		return g_strdup ("");
+
+	for (l = applet->players; l != NULL; l = l->next) {
+		McPlayerEntry *other = l->data;
+
+		if (g_strcmp0 (other->name, entry->name) == 0)
+			same_name++;
+	}
+
+	if (same_name > 1 &&
+	    entry->instance != NULL &&
+	    g_strcmp0 (entry->instance, entry->name) != 0) {
+		gsize name_len = (entry->name != NULL) ? strlen (entry->name) : 0;
+
+		if (name_len > 0 &&
+		    g_str_has_prefix (entry->instance, entry->name) &&
+		    entry->instance[name_len] == '.')
+			return g_strdup_printf ("%s (%s)", entry->name,
+			                        entry->instance + name_len + 1);
+
+		return g_strdup (entry->instance);
+	}
+
+	return g_strdup (entry->name != NULL ? entry->name : "");
+}
+
+/*
  * Applet widgets.
  */
 static void
 applet_update_buttons (MultimediaControlApplet *applet)
 {
-	gboolean active = FALSE;
+	gboolean prev_sens = FALSE;
+	gboolean play_sens = FALSE;
+	gboolean stop_sens = FALSE;
+	gboolean next_sens = FALSE;
 	const gchar *icon_name = "media-playback-start";
-	const gchar *name = NULL;
+	gchar *tooltip = NULL;
 
 	if (applet->selected != NULL) {
-		name = applet->selected->name;
+		McPlayerEntry *entry = applet->selected;
+		gboolean not_stopped = (entry->status != PLAYERCTL_PLAYBACK_STATUS_STOPPED);
+		gboolean can_control = FALSE;
+		gboolean can_play = FALSE;
+		gboolean can_pause = FALSE;
+		gboolean can_prev = FALSE;
+		gboolean can_next = FALSE;
+		gchar *display_name;
+		gchar *track;
 
-		if (applet->selected->status != PLAYERCTL_PLAYBACK_STATUS_STOPPED)
-			active = TRUE;
+		if (entry->player != NULL) {
+			g_object_get (entry->player,
+			              "can-control", &can_control,
+			              "can-play", &can_play,
+			              "can-pause", &can_pause,
+			              "can-go-previous", &can_prev,
+			              "can-go-next", &can_next,
+			              NULL);
+		}
 
-		if (applet->selected->status == PLAYERCTL_PLAYBACK_STATUS_PLAYING)
+		if (can_control) {
+			prev_sens = can_prev;
+			play_sens = can_play || can_pause;
+			stop_sens = not_stopped;
+			next_sens = can_next;
+		}
+		else {
+			prev_sens = not_stopped;
+			play_sens = TRUE;
+			stop_sens = not_stopped;
+			next_sens = not_stopped;
+		}
+
+		if (entry->status == PLAYERCTL_PLAYBACK_STATUS_PLAYING)
 			icon_name = "media-playback-pause";
+
+		display_name = applet_entry_display_name (applet, entry);
+		track = entry_track_text (entry);
+		if (g_strcmp0 (track, entry->name) != 0)
+			tooltip = g_strdup_printf ("%s — %s", display_name, track);
+		else
+			tooltip = g_strdup (display_name);
+		g_free (track);
+		g_free (display_name);
 	}
 
-	gtk_widget_set_sensitive (applet->prev_button, active);
-	gtk_button_set_image (GTK_BUTTON (applet->play_button),
-	                      gtk_image_new_from_icon_name (icon_name,
-	                                                    GTK_ICON_SIZE_BUTTON));
-	gtk_widget_set_sensitive (applet->stop_button, active);
-	gtk_widget_set_sensitive (applet->next_button, active);
+	gtk_widget_set_sensitive (applet->prev_button, prev_sens);
+	gtk_widget_set_sensitive (applet->play_button, play_sens);
+	gtk_widget_set_sensitive (applet->stop_button, stop_sens);
+	gtk_widget_set_sensitive (applet->next_button, next_sens);
+
+	if (applet->play_image != NULL &&
+	    g_strcmp0 (applet->play_icon_name, icon_name) != 0) {
+		gtk_image_set_from_icon_name (GTK_IMAGE (applet->play_image),
+		                              icon_name, GTK_ICON_SIZE_BUTTON);
+		applet->play_icon_name = icon_name;
+	}
 
 	gtk_widget_set_tooltip_text (GTK_WIDGET (applet->applet),
-	                             (name != NULL) ? name : _("Click to detect the player"));
+	                             tooltip != NULL ? tooltip : _("No media player detected"));
+	g_free (tooltip);
 }
 
 /*
@@ -531,16 +746,23 @@ applet_menu_refresh (MultimediaControlApplet *applet)
 	g_free (text);
 
 	/*
-	 * Album art of the current track.
+	 * Prevent underscores in artist/track names from being parsed
+	 * as GTK mnemonics, and update the album art image slot.
 	 */
 	if (applet->now_playing_item != NULL) {
-		image = gtk_image_menu_item_get_image (GTK_IMAGE_MENU_ITEM (applet->now_playing_item));
+		gtk_menu_item_set_use_underline (GTK_MENU_ITEM (applet->now_playing_item),
+		                                 FALSE);
 
-		if (image != NULL) {
-			if (applet->art_now_playing && entry != NULL && entry->art != NULL)
-				gtk_image_set_from_pixbuf (GTK_IMAGE (image), entry->art);
-			else
-				gtk_image_set_from_pixbuf (GTK_IMAGE (image), NULL);
+		if (GTK_IS_IMAGE_MENU_ITEM (applet->now_playing_item)) {
+			image = gtk_image_menu_item_get_image (
+					GTK_IMAGE_MENU_ITEM (applet->now_playing_item));
+
+			if (image != NULL) {
+				if (applet->art_now_playing && entry != NULL && entry->art != NULL)
+					gtk_image_set_from_pixbuf (GTK_IMAGE (image), entry->art);
+				else
+					gtk_image_clear (GTK_IMAGE (image));
+			}
 		}
 	}
 
@@ -551,18 +773,85 @@ applet_menu_refresh (MultimediaControlApplet *applet)
 static void
 player_item_toggled (GtkCheckMenuItem *item, McPlayerEntry *entry)
 {
-	if (gtk_check_menu_item_get_active (item))
+	if (entry->applet != NULL && gtk_check_menu_item_get_active (item))
 		applet_select_player (entry->applet, entry);
 }
 
 static void
-applet_menu_players_rebuild (MultimediaControlApplet *applet)
+applet_menu_player_item_update (MultimediaControlApplet *applet,
+                                McPlayerEntry           *entry)
 {
-	GtkWidget *item, *hbox, *image, *label;
-	McPlayerEntry *entry;
+	gchar *display_name;
+
+	if (entry->menu_label == NULL || entry->menu_image == NULL)
+		return;
+
+	display_name = applet_entry_display_name (applet, entry);
+
+	/*
+	 * What is playing on the other players: keep the player name
+	 * visible and append its track as "<player> - <Artist — Title>".
+	 */
+	if (applet->show_other_players && entry != applet->selected) {
+		gchar *track, *playing;
+
+		track = entry_track_text (entry);
+
+		if (g_strcmp0 (track, entry->name) != 0)
+			playing = g_strdup_printf ("%s - %s", display_name, track);
+		else
+			playing = g_strdup (display_name);
+		g_free (track);
+
+		gtk_label_set_text (GTK_LABEL (entry->menu_label), playing);
+		g_free (playing);
+	}
+	else {
+		gtk_label_set_text (GTK_LABEL (entry->menu_label), display_name);
+	}
+
+	g_free (display_name);
+
+	/*
+	 * Album art in the Players submenu: hide the image widget when
+	 * disabled or unavailable so entries do not gain a blank indent.
+	 */
+	if (applet->art_other_players) {
+		if (entry->art != NULL) {
+			gtk_image_set_from_pixbuf (GTK_IMAGE (entry->menu_image), entry->art);
+			gtk_widget_show (entry->menu_image);
+		}
+		else {
+			gtk_image_clear (GTK_IMAGE (entry->menu_image));
+			gtk_widget_hide (entry->menu_image);
+			entry_request_art (entry);
+		}
+	}
+	else {
+		gtk_image_clear (GTK_IMAGE (entry->menu_image));
+		gtk_widget_hide (entry->menu_image);
+	}
+}
+
+static void
+applet_menu_players_refresh (MultimediaControlApplet *applet)
+{
+	GList *l;
+
+	if (applet->players_menu == NULL)
+		return;
+
+	for (l = applet->players; l != NULL; l = l->next)
+		applet_menu_player_item_update (applet, MC_PLAYER_ENTRY (l->data));
+}
+
+static void
+applet_menu_players_clear (MultimediaControlApplet *applet)
+{
 	GList *l, *children;
-	gchar *text;
-	GSList *group = NULL;
+
+	for (l = applet->players; l != NULL; l = l->next)
+		mc_player_entry_clear_menu_refs (MC_PLAYER_ENTRY (l->data));
 
 	if (applet->players_menu == NULL)
 		return;
@@ -571,6 +860,20 @@ applet_menu_players_rebuild (MultimediaControlApplet *applet)
 	for (l = children; l != NULL; l = l->next)
 		gtk_widget_destroy (GTK_WIDGET (l->data));
 	g_list_free (children);
+}
+
+static void
+applet_menu_players_rebuild (MultimediaControlApplet *applet)
+{
+	GtkWidget *item, *hbox, *image, *label;
+	McPlayerEntry *entry;
+	GList *l;
+	GSList *group = NULL;
+
+	if (applet->players_menu == NULL)
+		return;
+
+	applet_menu_players_clear (applet);
 
 	if (applet->players == NULL) {
 		item = gtk_menu_item_new_with_label (_("No players detected"));
@@ -596,50 +899,27 @@ applet_menu_players_rebuild (MultimediaControlApplet *applet)
 		gtk_image_set_pixel_size (GTK_IMAGE (image), MC_ART_SIZE);
 		gtk_box_pack_start (GTK_BOX (hbox), image, FALSE, FALSE, 0);
 
-		text = mc_truncate_text (entry->name, 48);
-		label = gtk_label_new (text);
+		label = gtk_label_new (NULL);
 		gtk_label_set_xalign (GTK_LABEL (label), 0.0);
 		gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-		gtk_label_set_max_width_chars (GTK_LABEL (label), 40);
-		g_free (text);
+		gtk_label_set_max_width_chars (GTK_LABEL (label), 48);
 		gtk_box_pack_start (GTK_BOX (hbox), label, TRUE, TRUE, 0);
 
 		gtk_container_add (GTK_CONTAINER (item), hbox);
-		gtk_widget_show_all (hbox);
+		gtk_widget_show (label);
+		gtk_widget_show (hbox);
 
-		/*
-		 * What is playing on the other players: keep the player
-		 * name visible and append its track.
-		 */
-		if (applet->show_other_players && entry != applet->selected) {
-			gchar *track, *playing;
+		entry->menu_item = item;
+		entry->menu_image = image;
+		entry->menu_label = label;
+		g_object_add_weak_pointer (G_OBJECT (item), (gpointer *) &entry->menu_item);
+		g_object_add_weak_pointer (G_OBJECT (image), (gpointer *) &entry->menu_image);
+		g_object_add_weak_pointer (G_OBJECT (label), (gpointer *) &entry->menu_label);
 
-			track = entry_track_text (entry);
+		applet_menu_player_item_update (applet, entry);
 
-			if (g_strcmp0 (track, entry->name) != 0)
-				playing = g_strdup_printf ("%s - %s", entry->name, track);
-			else
-				playing = g_strdup (entry->name);
-			g_free (track);
-
-			text = mc_truncate_text (playing, 48);
-			g_free (playing);
-			gtk_label_set_text (GTK_LABEL (label), text);
-			g_free (text);
-		}
-
-		/*
-		 * Album art of the other players.
-		 */
-		if (applet->art_other_players) {
-			if (entry->art != NULL)
-				gtk_image_set_from_pixbuf (GTK_IMAGE (image), entry->art);
-			else
-				entry_request_art (entry);
-		}
-
-		g_signal_connect (G_OBJECT (item), "toggled",
-		                  G_CALLBACK (player_item_toggled), entry);
+		g_signal_connect_object (G_OBJECT (item), "toggled",
+		                         G_CALLBACK (player_item_toggled), entry, 0);
 
 		gtk_menu_shell_append (GTK_MENU_SHELL (applet->players_menu), item);
 		gtk_widget_show (item);
@@ -660,11 +940,27 @@ applet_select_player (MultimediaControlApplet *applet, McPlayerEntry *entry)
 
 	applet_update_buttons (applet);
 	applet_menu_refresh (applet);
+	applet_menu_players_refresh (applet);
 }
 
 /*
  * Playerctl signals.
  */
+static void
+player_capabilities_changed (GObject       *object,
+                             GParamSpec    *pspec,
+                             McPlayerEntry *entry)
+{
+	(void) object;
+	(void) pspec;
+
+	if (entry->applet == NULL)
+		return;
+
+	if (entry == entry->applet->selected)
+		applet_update_buttons (entry->applet);
+}
+
 static void
 player_playback_status (PlayerctlPlayer          *player,
                         PlayerctlPlaybackStatus   playback_status,
@@ -697,7 +993,7 @@ player_metadata (PlayerctlPlayer *player,
 		applet_menu_refresh (entry->applet);
 	}
 
-	applet_menu_players_rebuild (entry->applet);
+	applet_menu_players_refresh (entry->applet);
 }
 
 /*
@@ -755,6 +1051,7 @@ applet_add_player (MultimediaControlApplet *applet,
 	entry->applet = applet;
 	entry->name = g_strdup (player_name->name != NULL ? player_name->name : player_name->instance);
 	entry->instance = g_strdup (player_name->instance);
+	entry->source = player_name->source;
 
 	g_object_get (player, "playback-status", &entry->status, NULL);
 
@@ -762,6 +1059,16 @@ applet_add_player (MultimediaControlApplet *applet,
 	                  G_CALLBACK (player_playback_status), entry);
 	g_signal_connect (G_OBJECT (player), "metadata",
 	                  G_CALLBACK (player_metadata), entry);
+	g_signal_connect (G_OBJECT (player), "notify::can-control",
+	                  G_CALLBACK (player_capabilities_changed), entry);
+	g_signal_connect (G_OBJECT (player), "notify::can-play",
+	                  G_CALLBACK (player_capabilities_changed), entry);
+	g_signal_connect (G_OBJECT (player), "notify::can-pause",
+	                  G_CALLBACK (player_capabilities_changed), entry);
+	g_signal_connect (G_OBJECT (player), "notify::can-go-previous",
+	                  G_CALLBACK (player_capabilities_changed), entry);
+	g_signal_connect (G_OBJECT (player), "notify::can-go-next",
+	                  G_CALLBACK (player_capabilities_changed), entry);
 
 	player_entry_refresh_metadata (entry);
 
@@ -832,13 +1139,10 @@ manager_player_vanished (PlayerctlPlayerManager  *manager,
 static GSList *applet_media_key_instances = NULL;
 
 #ifdef GDK_WINDOWING_X11
-typedef void (*McPlayerCommand) (PlayerctlPlayer *player, GError **error);
-
 typedef struct {
-	KeySym           keysym;
-	const gchar     *name;
-	McPlayerCommand  command;
-	gboolean         ignore_repeat;
+	KeySym       keysym;
+	const gchar *method;
+	gboolean     ignore_repeat;
 } McMediaKeyDef;
 
 typedef struct {
@@ -847,11 +1151,11 @@ typedef struct {
 } McGrabbedKey;
 
 static const McMediaKeyDef applet_media_keys[] = {
-	{ XF86XK_AudioPlay,  "XF86AudioPlay",  playerctl_player_play_pause, TRUE  },
-	{ XF86XK_AudioPause, "XF86AudioPause", playerctl_player_pause,      TRUE  },
-	{ XF86XK_AudioStop,  "XF86AudioStop",  playerctl_player_stop,       TRUE  },
-	{ XF86XK_AudioNext,  "XF86AudioNext",  playerctl_player_next,       FALSE },
-	{ XF86XK_AudioPrev,  "XF86AudioPrev",  playerctl_player_previous,   FALSE },
+	{ XF86XK_AudioPlay,  "PlayPause", TRUE  },
+	{ XF86XK_AudioPause, "Pause",     TRUE  },
+	{ XF86XK_AudioStop,  "Stop",      TRUE  },
+	{ XF86XK_AudioNext,  "Next",      FALSE },
+	{ XF86XK_AudioPrev,  "Previous",  FALSE },
 };
 
 static int      applet_xi_opcode           = -1;
@@ -968,18 +1272,12 @@ applet_media_key_dispatch (guint def_index)
 {
 	MultimediaControlApplet *applet;
 	const McMediaKeyDef *def = &applet_media_keys[def_index];
-	GError *error = NULL;
 
 	applet = applet_media_keys_target ();
 	if (applet == NULL)
 		return;
 
-	def->command (applet->selected->player, &error);
-	if (error != NULL) {
-		g_warning ("Could not send '%s' to the player: %s",
-		           def->name, error->message);
-		g_clear_error (&error);
-	}
+	player_entry_send_command (applet->selected, def->method);
 }
 
 static GdkFilterReturn
@@ -1252,40 +1550,28 @@ static void
 player_button_prev (GtkWidget               *widget,
                     MultimediaControlApplet *applet)
 {
-	if (applet->selected == NULL)
-		return;
-
-	playerctl_player_previous (applet->selected->player, NULL);
+	player_entry_send_command (applet->selected, "Previous");
 }
 
 static void
 player_button_play_pause (GtkWidget               *widget,
                           MultimediaControlApplet *applet)
 {
-	if (applet->selected == NULL)
-		return;
-
-	playerctl_player_play_pause (applet->selected->player, NULL);
+	player_entry_send_command (applet->selected, "PlayPause");
 }
 
 static void
 player_button_stop (GtkWidget               *widget,
                     MultimediaControlApplet *applet)
 {
-	if (applet->selected == NULL)
-		return;
-
-	playerctl_player_stop (applet->selected->player, NULL);
+	player_entry_send_command (applet->selected, "Stop");
 }
 
 static void
 player_button_next (GtkWidget               *widget,
                     MultimediaControlApplet *applet)
 {
-	if (applet->selected == NULL)
-		return;
-
-	playerctl_player_next (applet->selected->player, NULL);
+	player_entry_send_command (applet->selected, "Next");
 }
 
 /*
@@ -1302,7 +1588,7 @@ applet_settings_changed (GSettings               *settings,
 	applet->grab_media_keys = g_settings_get_boolean (settings, MC_SETTINGS_KEY_GRAB_MEDIA_KEYS);
 
 	applet_menu_refresh (applet);
-	applet_menu_players_rebuild (applet);
+	applet_menu_players_refresh (applet);
 	applet_media_keys_sync ();
 }
 
@@ -1324,7 +1610,7 @@ about_response (GtkDialog               *dialog,
 	applet->about_dialog = NULL;
 }
 
-void
+static void
 multimedia_control_about_show (GtkAction               *action,
                                MultimediaControlApplet *applet)
 {
@@ -1398,6 +1684,7 @@ applet_setup_menu (MultimediaControlApplet *applet)
 	gtk_action_set_sensitive (applet->now_playing_action, FALSE);
 	gtk_action_group_add_action (applet->action_group,
 	                             applet->now_playing_action);
+	g_object_unref (applet->now_playing_action);
 
 	applet->players_action = gtk_action_new ("Players",
 	                                         _("Players"), NULL, NULL);
@@ -1409,25 +1696,33 @@ applet_setup_menu (MultimediaControlApplet *applet)
 	g_object_set (applet->players_action, "hide-if-empty", FALSE, NULL);
 	gtk_action_group_add_action (applet->action_group,
 	                             applet->players_action);
+	g_object_unref (applet->players_action);
 
 	mate_panel_applet_setup_menu (applet->applet, applet_menu_xml,
 	                              applet->action_group);
 
 	/*
 	 * The "Now Playing" proxy is a GtkImageMenuItem: enable its
-	 * image slot for the album art.
+	 * image slot for the album art and disable mnemonic parsing.
 	 */
 	proxies = gtk_action_get_proxies (applet->now_playing_action);
-	if (proxies != NULL) {
-		GtkWidget *image;
-
+	if (proxies != NULL && GTK_IS_MENU_ITEM (proxies->data)) {
 		applet->now_playing_item = GTK_WIDGET (proxies->data);
-		gtk_image_menu_item_set_always_show_image (GTK_IMAGE_MENU_ITEM (applet->now_playing_item),
-		                                           TRUE);
-		image = gtk_image_new ();
-		gtk_image_set_pixel_size (GTK_IMAGE (image), MC_ART_SIZE);
-		gtk_image_menu_item_set_image (GTK_IMAGE_MENU_ITEM (applet->now_playing_item),
-		                               image);
+		g_object_add_weak_pointer (G_OBJECT (applet->now_playing_item),
+		                           (gpointer *) &applet->now_playing_item);
+		gtk_menu_item_set_use_underline (GTK_MENU_ITEM (applet->now_playing_item),
+		                                 FALSE);
+
+		if (GTK_IS_IMAGE_MENU_ITEM (applet->now_playing_item)) {
+			GtkWidget *image;
+
+			gtk_image_menu_item_set_always_show_image (
+					GTK_IMAGE_MENU_ITEM (applet->now_playing_item), TRUE);
+			image = gtk_image_new ();
+			gtk_image_set_pixel_size (GTK_IMAGE (image), MC_ART_SIZE);
+			gtk_image_menu_item_set_image (
+					GTK_IMAGE_MENU_ITEM (applet->now_playing_item), image);
+		}
 	}
 
 	/*
@@ -1435,9 +1730,12 @@ applet_setup_menu (MultimediaControlApplet *applet)
 	 * ui manager; we fill it with a radio item per player.
 	 */
 	proxies = gtk_action_get_proxies (applet->players_action);
-	if (proxies != NULL) {
+	if (proxies != NULL && GTK_IS_MENU_ITEM (proxies->data)) {
 		item = GTK_WIDGET (proxies->data);
 		applet->players_menu = gtk_menu_item_get_submenu (GTK_MENU_ITEM (item));
+		if (applet->players_menu != NULL)
+			g_object_add_weak_pointer (G_OBJECT (applet->players_menu),
+			                           (gpointer *) &applet->players_menu);
 	}
 
 	/*
@@ -1474,6 +1772,22 @@ applet_destroy (MatePanelApplet         *applet_widget,
 		gtk_widget_destroy (applet->preferences_dialog);
 	if (applet->about_dialog != NULL)
 		gtk_widget_destroy (applet->about_dialog);
+
+	/*
+	 * Clear menu items and weak pointers before freeing players so
+	 * radio item signals cannot fire on freed McPlayerEntry objects.
+	 */
+	applet_menu_players_clear (applet);
+	if (applet->now_playing_item != NULL) {
+		g_object_remove_weak_pointer (G_OBJECT (applet->now_playing_item),
+		                              (gpointer *) &applet->now_playing_item);
+		applet->now_playing_item = NULL;
+	}
+	if (applet->players_menu != NULL) {
+		g_object_remove_weak_pointer (G_OBJECT (applet->players_menu),
+		                              (gpointer *) &applet->players_menu);
+		applet->players_menu = NULL;
+	}
 
 	/*
 	 * Detach every entry before freeing the applet so in-flight
@@ -1568,8 +1882,12 @@ multimedia_control_applet_factory (MatePanelApplet *applet_widget,
 	                    FALSE, FALSE, 0);
 	applet->prev_button = button;
 
-	button = GTK_WIDGET (gtk_button_new_from_icon_name ("media-playback-start",
-	                                                    GTK_ICON_SIZE_BUTTON));
+	button = gtk_button_new ();
+	applet->play_image = gtk_image_new_from_icon_name ("media-playback-start",
+	                                                   GTK_ICON_SIZE_BUTTON);
+	applet->play_icon_name = "media-playback-start";
+	gtk_button_set_image (GTK_BUTTON (button), applet->play_image);
+	gtk_button_set_always_show_image (GTK_BUTTON (button), TRUE);
 	gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
 	g_signal_connect (G_OBJECT (button), "clicked",
 	                  G_CALLBACK (player_button_play_pause), applet);
@@ -1622,7 +1940,8 @@ multimedia_control_applet_factory (MatePanelApplet *applet_widget,
 	gtk_widget_show_all (GTK_WIDGET (applet_widget));
 
 	/*
-	 * Check the players that are already running.
+	 * Check the players that are already running and ensure the menu
+	 * and buttons are initialized even when no players are active.
 	 */
 	g_object_get (applet->manager, "player-names", &names, NULL);
 
@@ -1630,6 +1949,8 @@ multimedia_control_applet_factory (MatePanelApplet *applet_widget,
 		applet_add_player (applet, l->data);
 
 	applet_update_buttons (applet);
+	applet_menu_refresh (applet);
+	applet_menu_players_rebuild (applet);
 
 	return TRUE;
 }

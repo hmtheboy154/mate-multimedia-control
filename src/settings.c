@@ -71,7 +71,7 @@ multimedia_control_preferences_show (MultimediaControlApplet *applet)
 
 	dialog = gtk_dialog_new_with_buttons (_("Multimedia Controls Preferences"),
 	                                      NULL,
-	                                      GTK_DIALOG_DESTROY_WITH_PARENT,
+	                                      0,
 	                                      _("_Close"), GTK_RESPONSE_CLOSE,
 	                                      NULL);
 	gtk_window_set_icon_name (GTK_WINDOW (dialog), "multimedia-player");
@@ -82,26 +82,28 @@ multimedia_control_preferences_show (MultimediaControlApplet *applet)
 	                  G_CALLBACK (preferences_destroyed), applet);
 
 	content = gtk_dialog_get_content_area (GTK_DIALOG (dialog));
+	gtk_container_set_border_width (GTK_CONTAINER (content), 12);
+	gtk_box_set_spacing (GTK_BOX (content), 6);
 
-	button = preferences_check_button (_("Show what is playing on other players"),
+	button = preferences_check_button (_("_Show what is playing on other players"),
 	                                   applet->settings,
 	                                   MC_SETTINGS_KEY_OTHER_PLAYERS);
-	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 6);
+	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 0);
 
-	button = preferences_check_button (_("Show album art for the current player"),
+	button = preferences_check_button (_("Show album art for the _current player"),
 	                                   applet->settings,
 	                                   MC_SETTINGS_KEY_ART_NOW_PLAYING);
-	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 6);
+	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 0);
 
-	button = preferences_check_button (_("Show album art for the other players"),
+	button = preferences_check_button (_("Show album art for the _other players"),
 	                                   applet->settings,
 	                                   MC_SETTINGS_KEY_ART_OTHER_PLAYERS);
-	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 6);
+	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 0);
 
-	button = preferences_check_button (_("Grab multimedia keys for the selected player"),
+	button = preferences_check_button (_("_Grab multimedia keys for the selected player"),
 	                                   applet->settings,
 	                                   MC_SETTINGS_KEY_GRAB_MEDIA_KEYS);
-	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 6);
+	gtk_box_pack_start (GTK_BOX (content), button, FALSE, FALSE, 0);
 
 	gtk_widget_show_all (content);
 

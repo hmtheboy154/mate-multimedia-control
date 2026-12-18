@@ -65,19 +65,21 @@ typedef struct {
 
 	GtkWidget               *prev_button;
 	GtkWidget               *play_button;
+	GtkWidget               *play_image;
 	GtkWidget               *stop_button;
 	GtkWidget               *next_button;
+	const gchar             *play_icon_name;
 
 	/*
 	 * Popup menu. The menu itself is owned by the lib's ui manager;
-	 * we only keep the proxies of our actions and the submenu that
-	 * holds the player list.
+	 * action_group owns now_playing_action and players_action, and
+	 * now_playing_item / players_menu are tracked with weak pointers.
 	 */
 	GtkActionGroup          *action_group;
 	GtkAction               *now_playing_action;
 	GtkAction               *players_action;
 	GtkWidget               *now_playing_item;   /* weak, may be NULL */
-	GtkWidget               *players_menu;       /* owned by the proxy item */
+	GtkWidget               *players_menu;       /* weak, may be NULL */
 
 	/*
 	 * Settings and about dialogs, kept around to present instead of
