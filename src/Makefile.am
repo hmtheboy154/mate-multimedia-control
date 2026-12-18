@@ -1,8 +1,11 @@
-MULTIMEDIA_CONTROL_FLAGS = @MULTIMEDIA_CONTROL_FLAGS@
-MULTIMEDIA_CONTROL_LIBS = @MULTIMEDIA_CONTROL_LIBS@
+AM_CPPFLAGS = \
+	-DMATELOCALEDIR="\"$(localedir)\"" \
+	$(APPLET_CFLAGS) \
+	$(X11_CFLAGS)
 
-AM_CPPFLAGS = @GTK_CFLAGS@ @SOUP_CFLAGS@ @X11_CFLAGS@ @MULTIMEDIA_CONTROL_FLAGS@
-LDADD = @GTK_LIBS@ @SOUP_LIBS@ @X11_LIBS@ @MULTIMEDIA_CONTROL_LIBS@
+AM_CFLAGS = -Wall -Wextra
+
+LDADD = $(APPLET_LIBS) $(X11_LIBS)
 
 libexec_PROGRAMS = multimedia-control-applet
 
@@ -22,6 +25,22 @@ appletdir       = $(datadir)/mate-panel/applets
 applet_in_files = org.mate.applets.MultimediaControlApplet.mate-panel-applet.in
 applet_DATA     = $(applet_in_files:.mate-panel-applet.in=.mate-panel-applet)
 
+$(applet_DATA): $(applet_in_files) Makefile
+	$(AM_V_GEN)$(SED) -e 's|@LIBEXECDIR@|$(libexecdir)|g' $< > $@.tmp && mv $@.tmp $@
+
 servicedir       = $(datadir)/dbus-1/services
 service_in_files = org.mate.panel.applet.MultimediaControlApplet.service.in
 service_DATA     = $(service_in_files:.service.in=.service)
+
+$(service_DATA): $(service_in_files) Makefile
+	$(AM_V_GEN)$(SED) -e 's|@LIBEXECDIR@|$(libexecdir)|g' $< > $@.tmp && mv $@.tmp $@
+
+EXTRA_DIST = \
+	$(gsettings_SCHEMAS) \
+	$(applet_in_files) \
+	$(service_in_files)
+
+CLEANFILES = \
+	$(applet_DATA) \
+	$(service_DATA) \
+	*.gschema.valid

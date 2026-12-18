@@ -1,78 +1,42 @@
 # Process this file with autoconf to produce a configure script.
-AC_PREREQ([2.66])
-AC_INIT([mate-applet-multimedia-control], [0.2], [mati86dl@gmail.com])
+AC_PREREQ([2.69])
+AC_INIT([mate-applet-multimedia-control], [0.2], [https://github.com/hmtheboy154/mate-multimedia-control/issues])
 
-AM_INIT_AUTOMAKE([-Wall])
+AM_INIT_AUTOMAKE([foreign -Wall])
+AM_SILENT_RULES([yes])
 
 AC_CONFIG_HEADERS([config.h])
 
-# prefix
-if test "x$prefix" = "xNONE" ; then
-	prefix="/usr/local"
-fi
-if test "x$exec_prefix" = "xNONE" ; then
-	exec_prefix=$prefix
-fi
-PREFIX=$prefix
-AC_SUBST([PREFIX])
-BINDIR=$exec_prefix/bin
-AC_SUBST([BINDIR])
-SBINDIR=$exec_prefix/sbin
-AC_SUBST([SBINDIR])
-DATAROOTDIR=$prefix/share
-AC_SUBST([DATAROOTDIR])
-LIBEXECDIR=$prefix/libexec
-if test "$libexecdir" != '${exec_prefix}/libexec'; then
-        LIBEXECDIR=$libexecdir
-fi
-AC_SUBST([LIBEXECDIR])
-
 ### Checks for programs
-
-# GCC
 AC_PROG_CC
-MAKEFILE_CC=`which gcc`
-AC_SUBST([MAKEFILE_CC])
+AC_PROG_SED
 
-### Checks for libraries.
-LIBMATEPANELAPPLET="no"
-PKG_CHECK_MODULES([LIBMATEPANELAPPLET_4], [libmatepanelapplet-4.0], [LIBMATEPANELAPPLET="libmatepanelapplet-4.0"], [
-        PKG_CHECK_MODULES([LIBMATEPANELAPPLET_3], [libmatepanelapplet-3.0], [LIBMATEPANELAPPLET="libmatepanelapplet-3.0"], [
-                PKG_CHECK_MODULES([LIBMATEPANELAPPLET_2], [libmatepanelapplet-2.0], [LIBMATEPANELAPPLET="libmatepanelapplet-2.0"], [
-                        AC_MSG_ERROR(["*** libmatepanelapplet not found."])
-                ])
-        ])
+### Checks for libraries
+PKG_CHECK_MODULES([APPLET], [
+	glib-2.0 >= 2.66
+	gio-2.0 >= 2.66
+	gdk-pixbuf-2.0
+	gtk+-3.0 >= 3.22
+	libmatepanelapplet-4.0
+	playerctl >= 2.0
+	libsoup-3.0
 ])
 
-### Check for packages
-PKG_CHECK_MODULES([GTK], [gtk+-3.0])
-PKG_CHECK_MODULES([GLIB], [glib-2.0])
-PKG_CHECK_MODULES([X11], [x11 xi])
-PKG_CHECK_MODULES([PLAYERCTL], [playerctl])
-PKG_CHECK_MODULES([SOUP], [libsoup-3.0])
+PKG_CHECK_MODULES([X11], [gdk-x11-3.0 x11 xi], [have_x11=yes], [have_x11=no])
 
-# Translation support (used by the menu labels)
+# Translation domain (used by the menu labels)
 GETTEXT_PACKAGE=mate-applet-multimedia-control
 AC_SUBST([GETTEXT_PACKAGE])
-AC_DEFINE([GETTEXT_PACKAGE], ["mate-applet-multimedia-control"], [Gettext package])
+AC_DEFINE_UNQUOTED([GETTEXT_PACKAGE], ["$GETTEXT_PACKAGE"], [Gettext package])
 
 GLIB_GSETTINGS
 
-# Makefiles
-MULTIMEDIA_CONTROL_FLAGS=`$PKG_CONFIG --cflags-only-I $LIBMATEPANELAPPLET playerctl`
-MULTIMEDIA_CONTROL_LIBS=`$PKG_CONFIG --libs $LIBMATEPANELAPPLET playerctl`
-AC_SUBST([MULTIMEDIA_CONTROL_FLAGS])
-AC_SUBST([MULTIMEDIA_CONTROL_LIBS])
-
 AC_CONFIG_FILES([Makefile src/Makefile])
-AC_CONFIG_FILES([src/org.mate.applets.MultimediaControlApplet.mate-panel-applet])
-AC_CONFIG_FILES([src/org.mate.panel.applet.MultimediaControlApplet.service])
 
-# Grand finale
 AC_OUTPUT
 
 echo
-echo "Configuration complete."
+echo "Configuration complete (X11 media keys: $have_x11)."
 echo
 echo "Now, run make."
-echo 
+echo
