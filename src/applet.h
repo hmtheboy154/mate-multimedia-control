@@ -42,13 +42,7 @@
 #define MC_SETTINGS_KEY_ART_OTHER_PLAYERS "album-art-other-players"
 #define MC_SETTINGS_KEY_GRAB_MEDIA_KEYS "grab-media-keys"
 
-/*
- * One discovered player and the metadata we cached from its signals.
- * The struct is defined in main.c; the GTask machinery keeps it alive
- * while an artwork load is in flight.
- */
-#define MC_TYPE_PLAYER_ENTRY (mc_player_entry_get_type ())
-G_DECLARE_FINAL_TYPE (McPlayerEntry, mc_player_entry, MC, PLAYER_ENTRY, GObject)
+typedef struct _McPlayerEntry McPlayerEntry;
 
 typedef struct {
 	MatePanelApplet         *applet;
@@ -93,5 +87,13 @@ typedef struct {
 	GtkWidget               *preferences_dialog;
 	GtkWidget               *about_dialog;
 } MultimediaControlApplet;
+
+void   applet_update_buttons         (MultimediaControlApplet *applet);
+void   applet_select_player          (MultimediaControlApplet *applet,
+                                      McPlayerEntry           *entry);
+gchar *applet_entry_display_name     (MultimediaControlApplet *applet,
+                                      McPlayerEntry           *entry);
+void   multimedia_control_about_show (GtkAction               *action,
+                                      MultimediaControlApplet *applet);
 
 #endif /* __MULTIMEDIA_CONTROL_APPLET_H__ */

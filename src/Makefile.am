@@ -8,6 +8,9 @@ libexec_PROGRAMS = multimedia-control-applet
 
 multimedia_control_applet_SOURCES = \
 	main.c \
+	player-entry.c player-entry.h \
+	menu.c menu.h \
+	media-keys.c media-keys.h \
 	art.c art.h \
 	settings.c settings.h \
 	applet.h

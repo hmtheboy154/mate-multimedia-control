@@ -35,6 +35,7 @@ preferences_response (GtkWidget               *dialog,
                       gint                     response_id,
                       MultimediaControlApplet *applet)
 {
+	(void) response_id;
 	gtk_widget_destroy (dialog);
 	applet->preferences_dialog = NULL;
 }
@@ -43,6 +44,7 @@ static void
 preferences_destroyed (GtkWidget               *widget,
                        MultimediaControlApplet *applet)
 {
+	(void) widget;
 	applet->preferences_dialog = NULL;
 }
 
