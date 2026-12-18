@@ -63,12 +63,17 @@ typedef struct {
 	gboolean                 art_other_players;
 	gboolean                 grab_media_keys;
 
+	GtkWidget               *box;
 	GtkWidget               *prev_button;
+	GtkWidget               *prev_image;
 	GtkWidget               *play_button;
 	GtkWidget               *play_image;
 	GtkWidget               *stop_button;
+	GtkWidget               *stop_image;
 	GtkWidget               *next_button;
+	GtkWidget               *next_image;
 	const gchar             *play_icon_name;
+	gint                     icon_pixel_size;
 
 	/*
 	 * Popup menu. The menu itself is owned by the lib's ui manager;

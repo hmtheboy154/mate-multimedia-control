@@ -718,12 +718,113 @@ applet_update_buttons (MultimediaControlApplet *applet)
 	    g_strcmp0 (applet->play_icon_name, icon_name) != 0) {
 		gtk_image_set_from_icon_name (GTK_IMAGE (applet->play_image),
 		                              icon_name, GTK_ICON_SIZE_BUTTON);
+		if (applet->icon_pixel_size > 0)
+			gtk_image_set_pixel_size (GTK_IMAGE (applet->play_image),
+			                          applet->icon_pixel_size);
 		applet->play_icon_name = icon_name;
+	}
+
+	if (applet->selected != NULL) {
+		const gchar *play_action =
+			(applet->selected->status == PLAYERCTL_PLAYBACK_STATUS_PLAYING) ?
+			_("Pause") : _("Play");
+		gchar *play_tip = g_strdup_printf ("%s (%s)", play_action, tooltip);
+
+		gtk_widget_set_tooltip_text (applet->play_button, play_tip);
+		atk_object_set_name (gtk_widget_get_accessible (applet->play_button),
+		                     play_action);
+		g_free (play_tip);
+	}
+	else {
+		gtk_widget_set_tooltip_text (applet->play_button, _("No media player detected"));
+		atk_object_set_name (gtk_widget_get_accessible (applet->play_button),
+		                     _("Play"));
 	}
 
 	gtk_widget_set_tooltip_text (GTK_WIDGET (applet->applet),
 	                             tooltip != NULL ? tooltip : _("No media player detected"));
 	g_free (tooltip);
+}
+
+static void
+applet_apply_orient (MultimediaControlApplet *applet,
+                     MatePanelAppletOrient    orient)
+{
+	GtkOrientation gtk_orient;
+
+	if (applet->box == NULL)
+		return;
+
+	gtk_orient = (orient == MATE_PANEL_APPLET_ORIENT_LEFT ||
+	              orient == MATE_PANEL_APPLET_ORIENT_RIGHT) ?
+	             GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL;
+	gtk_orientable_set_orientation (GTK_ORIENTABLE (applet->box), gtk_orient);
+}
+
+static void
+applet_change_orient (MatePanelApplet         *applet_widget,
+                      MatePanelAppletOrient    orient,
+                      MultimediaControlApplet *applet)
+{
+	(void) applet_widget;
+	applet_apply_orient (applet, orient);
+}
+
+static void
+applet_apply_size (MultimediaControlApplet *applet, guint panel_size)
+{
+	gint pixel_size;
+
+	if (panel_size < 28)
+		pixel_size = 16;
+	else if (panel_size < 36)
+		pixel_size = 22;
+	else if (panel_size < 48)
+		pixel_size = 24;
+	else
+		pixel_size = 32;
+
+	applet->icon_pixel_size = pixel_size;
+
+	if (applet->prev_image != NULL)
+		gtk_image_set_pixel_size (GTK_IMAGE (applet->prev_image), pixel_size);
+	if (applet->play_image != NULL)
+		gtk_image_set_pixel_size (GTK_IMAGE (applet->play_image), pixel_size);
+	if (applet->stop_image != NULL)
+		gtk_image_set_pixel_size (GTK_IMAGE (applet->stop_image), pixel_size);
+	if (applet->next_image != NULL)
+		gtk_image_set_pixel_size (GTK_IMAGE (applet->next_image), pixel_size);
+}
+
+static void
+applet_change_size (MatePanelApplet         *applet_widget,
+                    guint                    size,
+                    MultimediaControlApplet *applet)
+{
+	(void) applet_widget;
+	applet_apply_size (applet, size);
+}
+
+static GtkWidget *
+applet_make_button (const gchar  *icon_name,
+                    const gchar  *tooltip,
+                    GtkWidget   **image_out)
+{
+	GtkWidget *button, *image;
+
+	button = gtk_button_new ();
+	image = gtk_image_new_from_icon_name (icon_name, GTK_ICON_SIZE_BUTTON);
+	gtk_button_set_image (GTK_BUTTON (button), image);
+	gtk_button_set_always_show_image (GTK_BUTTON (button), TRUE);
+	gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+	gtk_widget_set_focus_on_click (button, FALSE);
+	gtk_widget_set_tooltip_text (button, tooltip);
+	atk_object_set_name (gtk_widget_get_accessible (button), tooltip);
+
+	if (image_out != NULL)
+		*image_out = image;
+
+	return button;
 }
 
 /*
@@ -1871,49 +1972,50 @@ multimedia_control_applet_factory (MatePanelApplet *applet_widget,
 	/*
 	 * Widgets.
 	 */
-	box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+	mate_panel_applet_set_flags (applet_widget, MATE_PANEL_APPLET_EXPAND_MINOR);
+	mate_panel_applet_set_background_widget (applet_widget,
+	                                         GTK_WIDGET (applet_widget));
 
-	button = GTK_WIDGET (gtk_button_new_from_icon_name ("media-skip-backward",
-	                                                    GTK_ICON_SIZE_BUTTON));
-	gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+	box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+	applet->box = box;
+
+	button = applet_make_button ("media-skip-backward", _("Previous track"),
+	                             &applet->prev_image);
 	g_signal_connect (G_OBJECT (button), "clicked",
 	                  G_CALLBACK (player_button_prev), applet);
-	gtk_box_pack_start (GTK_BOX (box), GTK_WIDGET (button),
-	                    FALSE, FALSE, 0);
+	gtk_box_pack_start (GTK_BOX (box), button, FALSE, FALSE, 0);
 	applet->prev_button = button;
 
-	button = gtk_button_new ();
-	applet->play_image = gtk_image_new_from_icon_name ("media-playback-start",
-	                                                   GTK_ICON_SIZE_BUTTON);
+	button = applet_make_button ("media-playback-start", _("Play"),
+	                             &applet->play_image);
 	applet->play_icon_name = "media-playback-start";
-	gtk_button_set_image (GTK_BUTTON (button), applet->play_image);
-	gtk_button_set_always_show_image (GTK_BUTTON (button), TRUE);
-	gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
 	g_signal_connect (G_OBJECT (button), "clicked",
 	                  G_CALLBACK (player_button_play_pause), applet);
-	gtk_box_pack_start (GTK_BOX (box), GTK_WIDGET (button),
-	                    FALSE, FALSE, 0);
+	gtk_box_pack_start (GTK_BOX (box), button, FALSE, FALSE, 0);
 	applet->play_button = button;
 
-	button = GTK_WIDGET (gtk_button_new_from_icon_name ("media-playback-stop",
-	                                                    GTK_ICON_SIZE_BUTTON));
-	gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+	button = applet_make_button ("media-playback-stop", _("Stop"),
+	                             &applet->stop_image);
 	g_signal_connect (G_OBJECT (button), "clicked",
 	                  G_CALLBACK (player_button_stop), applet);
-	gtk_box_pack_start (GTK_BOX (box), GTK_WIDGET (button),
-	                    FALSE, FALSE, 0);
+	gtk_box_pack_start (GTK_BOX (box), button, FALSE, FALSE, 0);
 	applet->stop_button = button;
 
-	button = GTK_WIDGET (gtk_button_new_from_icon_name ("media-skip-forward",
-	                                                    GTK_ICON_SIZE_BUTTON));
-	gtk_button_set_relief (GTK_BUTTON (button), GTK_RELIEF_NONE);
+	button = applet_make_button ("media-skip-forward", _("Next track"),
+	                             &applet->next_image);
 	g_signal_connect (G_OBJECT (button), "clicked",
 	                  G_CALLBACK (player_button_next), applet);
-	gtk_box_pack_start (GTK_BOX (box), GTK_WIDGET (button),
-	                    FALSE, FALSE, 0);
+	gtk_box_pack_start (GTK_BOX (box), button, FALSE, FALSE, 0);
 	applet->next_button = button;
 
 	gtk_container_add (GTK_CONTAINER (applet_widget), box);
+
+	applet_apply_orient (applet, mate_panel_applet_get_orient (applet_widget));
+	applet_apply_size (applet, mate_panel_applet_get_size (applet_widget));
+	g_signal_connect (G_OBJECT (applet_widget), "change-orient",
+	                  G_CALLBACK (applet_change_orient), applet);
+	g_signal_connect (G_OBJECT (applet_widget), "change-size",
+	                  G_CALLBACK (applet_change_size), applet);
 
 	/*
 	 * Popup menu.
