@@ -1,19 +1,21 @@
 pkgbase = mate-applet-multimedia-control
 	pkgdesc = MATE panel applet to control media players compatible with MPRIS2
 	pkgver = 0.2
-	pkgrel = 4
+	pkgrel = 5
 	url = https://github.com/hmtheboy154/mate-multimedia-control
 	arch = x86_64
 	license = GPL-3.0-or-later
 	makedepends = git
+	depends = gdk-pixbuf2
 	depends = glib2
+	depends = glibc
 	depends = gtk3
+	depends = libsoup3
 	depends = libx11
 	depends = libxi
-	depends = libsoup3
 	depends = mate-panel
 	depends = playerctl
-	source = git+https://github.com/hmtheboy154/mate-multimedia-control.git#commit=3012711c6b94b3c5f37b522a1a3de278c6d44ae7
+	source = git+https://github.com/hmtheboy154/mate-multimedia-control.git#commit=2af38be3f849276c0b89c53795fb9ee84235aff2
 	b2sums = SKIP
 
 pkgname = mate-applet-multimedia-control

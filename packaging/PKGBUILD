@@ -3,22 +3,24 @@
 
 pkgname=mate-applet-multimedia-control
 pkgver=0.2
-pkgrel=4
+pkgrel=5
 pkgdesc="MATE panel applet to control media players compatible with MPRIS2"
 arch=(x86_64)
 url='https://github.com/hmtheboy154/mate-multimedia-control'
 license=(GPL-3.0-or-later)
 depends=(
+  gdk-pixbuf2
   glib2
+  glibc
   gtk3
+  libsoup3
   libx11
   libxi
-  libsoup3
   mate-panel
   playerctl
 )
 makedepends=(git)
-source=("git+https://github.com/hmtheboy154/mate-multimedia-control.git#commit=3012711c6b94b3c5f37b522a1a3de278c6d44ae7")
+source=("git+https://github.com/hmtheboy154/mate-multimedia-control.git#commit=2af38be3f849276c0b89c53795fb9ee84235aff2")
 b2sums=('SKIP')
 
 prepare() {
@@ -31,17 +33,14 @@ build() {
   cd mate-multimedia-control
   ./configure \
     --prefix=/usr \
-    --libexecdir=/usr/lib \
+    --libexecdir="/usr/lib/$pkgname" \
     --sysconfdir=/etc \
-    --localstatedir=/var
+    --localstatedir=/var \
+    --disable-schemas-compile
   make
 }
 
 package() {
   cd mate-multimedia-control
   make DESTDIR="$pkgdir" install
-
-  # gschemas.compiled belongs to the filesystem, not to this package:
-  # the glib pacman hook recompiles the schemas after the transaction.
-  rm -f "$pkgdir/usr/share/glib-2.0/schemas/gschemas.compiled"
 }
