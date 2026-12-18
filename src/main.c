@@ -17,6 +17,7 @@
 /*************************************************************************/
 
 #include <glib/gi18n.h>
+#include <glib/gstdio.h>
 #include <string.h>
 
 #include <gdk/gdkx.h>
@@ -86,6 +87,7 @@ struct _McPlayerEntry {
 	gchar                   *title;
 	gchar                   *artist;
 	gchar                   *art_url;
+	gint64                   art_mtime;
 	GdkPixbuf               *art;
 	GCancellable            *art_cancel;
 	gboolean                 art_failed;
@@ -93,12 +95,80 @@ struct _McPlayerEntry {
 
 G_DEFINE_TYPE (McPlayerEntry, mc_player_entry, G_TYPE_OBJECT);
 
+/*
+ * Sanitize a metadata display string: replace control characters and
+ * newlines with spaces, strip surrounding whitespace, and normalize
+ * empty strings to NULL. Takes ownership of @str.
+ */
 static gchar *
-mc_truncate_text (const gchar *text, gsize max_chars)
+mc_clean_display_string (gchar *str)
+{
+	gchar *p;
+
+	if (str == NULL)
+		return NULL;
+
+	for (p = str; *p != '\0'; p++) {
+		guchar c = (guchar) *p;
+
+		if (c < 0x20 || c == 0x7f)
+			*p = ' ';
+	}
+
+	g_strstrip (str);
+	if (*str == '\0') {
+		g_free (str);
+		return NULL;
+	}
+
+	return str;
+}
+
+/*
+ * Normalize a URI metadata string: trim whitespace and turn empty
+ * strings into NULL. Takes ownership of @uri.
+ */
+static gchar *
+mc_clean_uri_string (gchar *uri)
+{
+	if (uri == NULL)
+		return NULL;
+
+	g_strstrip (uri);
+	if (*uri == '\0') {
+		g_free (uri);
+		return NULL;
+	}
+
+	return uri;
+}
+
+static gint64
+mc_art_url_mtime (const gchar *art_url)
+{
+	gchar *filename;
+	GStatBuf st;
+	gint64 mtime = 0;
+
+	if (art_url == NULL || !g_str_has_prefix (art_url, "file://"))
+		return 0;
+
+	filename = g_filename_from_uri (art_url, NULL, NULL);
+	if (filename != NULL) {
+		if (g_stat (filename, &st) == 0)
+			mtime = (gint64) st.st_mtime;
+		g_free (filename);
+	}
+
+	return mtime;
+}
+
+static gchar *
+mc_truncate_text (const gchar *text, glong max_chars)
 {
 	gchar *part, *truncated;
 
-	if (text == NULL)
+	if (text == NULL || max_chars <= 0)
 		return g_strdup ("");
 
 	if (g_utf8_strlen (text, -1) <= max_chars)
@@ -192,6 +262,102 @@ entry_request_art (McPlayerEntry *entry)
 	                          art_loaded, NULL);
 }
 
+static void
+player_entry_apply_metadata (McPlayerEntry *entry,
+                             gchar         *title,
+                             gchar         *artist,
+                             gchar         *art_url)
+{
+	gint64 art_mtime;
+	gboolean art_changed;
+
+	title = mc_clean_display_string (title);
+	artist = mc_clean_display_string (artist);
+	art_url = mc_clean_uri_string (art_url);
+
+	art_mtime = mc_art_url_mtime (art_url);
+	art_changed = (g_strcmp0 (art_url, entry->art_url) != 0) ||
+	              (art_url != NULL &&
+	               g_str_has_prefix (art_url, "file://") &&
+	               art_mtime != entry->art_mtime);
+
+	if (art_changed) {
+		g_free (entry->art_url);
+		entry->art_url = art_url;
+		entry->art_mtime = art_mtime;
+		entry->art_failed = FALSE;
+		g_clear_object (&entry->art);
+	}
+	else {
+		g_free (art_url);
+	}
+
+	g_free (entry->title);
+	entry->title = title;
+
+	g_free (entry->artist);
+	entry->artist = artist;
+}
+
+static gchar *
+metadata_extract_artist (GVariant *metadata)
+{
+	GVariant *val;
+	gchar *result = NULL;
+
+	val = g_variant_lookup_value (metadata, "xesam:artist", NULL);
+	if (val == NULL)
+		return NULL;
+
+	if (g_variant_is_of_type (val, G_VARIANT_TYPE_STRING_ARRAY)) {
+		gsize len = 0;
+		const gchar **artists = g_variant_get_strv (val, &len);
+		GString *joined = g_string_new (NULL);
+		gsize i;
+
+		for (i = 0; i < len; i++) {
+			gchar *item = mc_clean_display_string (g_strdup (artists[i]));
+
+			if (item != NULL) {
+				if (joined->len > 0)
+					g_string_append (joined, ", ");
+				g_string_append (joined, item);
+				g_free (item);
+			}
+		}
+
+		g_free (artists);
+		result = g_string_free (joined, joined->len == 0);
+	}
+	else if (g_variant_is_of_type (val, G_VARIANT_TYPE_STRING)) {
+		result = g_strdup (g_variant_get_string (val, NULL));
+	}
+
+	g_variant_unref (val);
+	return result;
+}
+
+static void
+player_entry_update_from_variant (McPlayerEntry *entry,
+                                  GVariant      *metadata)
+{
+	const gchar *raw_title = NULL;
+	const gchar *raw_art_url = NULL;
+	gchar *title = NULL;
+	gchar *artist = NULL;
+	gchar *art_url = NULL;
+
+	if (g_variant_lookup (metadata, "xesam:title", "&s", &raw_title))
+		title = g_strdup (raw_title);
+
+	artist = metadata_extract_artist (metadata);
+
+	if (g_variant_lookup (metadata, "mpris:artUrl", "&s", &raw_art_url))
+		art_url = g_strdup (raw_art_url);
+
+	player_entry_apply_metadata (entry, title, artist, art_url);
+}
+
 /*
  * Read the metadata of a player into the entry cache.
  */
@@ -204,13 +370,13 @@ player_entry_refresh_metadata (McPlayerEntry *entry)
 	title = playerctl_player_get_title (entry->player, &error);
 	if (error != NULL) {
 		g_debug ("Could not read the track title: %s", error->message);
-		g_error_free (error);
+		g_clear_error (&error);
 	}
 
 	artist = playerctl_player_get_artist (entry->player, &error);
 	if (error != NULL) {
 		g_debug ("Could not read the track artist: %s", error->message);
-		g_error_free (error);
+		g_clear_error (&error);
 	}
 
 	/*
@@ -222,27 +388,10 @@ player_entry_refresh_metadata (McPlayerEntry *entry)
 	                                                "mpris:artUrl", &error);
 	if (error != NULL) {
 		g_debug ("Could not read the album art url: %s", error->message);
-		g_error_free (error);
+		g_clear_error (&error);
 	}
 
-	if (g_strcmp0 (art_url, entry->art_url) != 0) {
-		g_free (entry->art_url);
-		entry->art_url = art_url;
-
-		if (entry->art != NULL) {
-			g_object_unref (entry->art);
-			entry->art = NULL;
-		}
-	}
-	else {
-		g_free (art_url);
-	}
-
-	g_free (entry->title);
-	entry->title = title;
-
-	g_free (entry->artist);
-	entry->artist = artist;
+	player_entry_apply_metadata (entry, title, artist, art_url);
 }
 
 static void
@@ -498,9 +647,10 @@ player_metadata (PlayerctlPlayer *player,
                  GVariant        *metadata,
                  McPlayerEntry   *entry)
 {
-	player_entry_refresh_metadata (entry);
-
-	entry->art_failed = FALSE;
+	if (metadata != NULL && g_variant_is_of_type (metadata, G_VARIANT_TYPE_VARDICT))
+		player_entry_update_from_variant (entry, metadata);
+	else
+		player_entry_refresh_metadata (entry);
 
 	if (entry == entry->applet->selected) {
 		applet_update_buttons (entry->applet);
@@ -553,8 +703,8 @@ applet_add_player (MultimediaControlApplet *applet,
 	if (player == NULL) {
 		g_warning ("Could not connect to player '%s': %s",
 		           player_name->name != NULL ? player_name->name : "?",
-		           error->message);
-		g_error_free (error);
+		           error != NULL ? error->message : "unknown error");
+		g_clear_error (&error);
 		return;
 	}
 
@@ -1137,8 +1287,9 @@ multimedia_control_applet_factory (MatePanelApplet *applet_widget,
 	 */
 	applet->manager = playerctl_player_manager_new (&error);
 	if (applet->manager == NULL) {
-		g_warning ("Could not create the player manager: %s", error->message);
-		g_error_free (error);
+		g_warning ("Could not create the player manager: %s",
+		           error != NULL ? error->message : "unknown error");
+		g_clear_error (&error);
 		g_object_unref (applet->settings);
 		g_free (applet);
 		return FALSE;
