@@ -19,14 +19,16 @@
 #ifndef __MULTIMEDIA_CONTROL_ART_H__
 #define __MULTIMEDIA_CONTROL_ART_H__
 
+#include <gio/gio.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 
-void       multimedia_art_get_async (gpointer             owner,
-                                     const gchar         *art_url,
-                                     gint                 size,
-                                     GAsyncReadyCallback  callback,
-                                     gpointer             user_data);
-GdkPixbuf *multimedia_art_get_finish (GAsyncResult  *result,
-                                      GError       **error);
+void       multimedia_art_get_async  (gpointer             owner,
+                                      const gchar         *art_url,
+                                      gint                 size,
+                                      GCancellable        *cancellable,
+                                      GAsyncReadyCallback  callback,
+                                      gpointer             user_data);
+GdkPixbuf *multimedia_art_get_finish (GAsyncResult        *result,
+                                      GError             **error);
 
 #endif /* __MULTIMEDIA_CONTROL_ART_H__ */

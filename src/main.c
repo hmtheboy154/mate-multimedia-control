@@ -259,7 +259,7 @@ entry_request_art (McPlayerEntry *entry)
 		return;
 
 	multimedia_art_get_async (entry, entry->art_url, MC_ART_SIZE,
-	                          art_loaded, NULL);
+	                          entry->art_cancel, art_loaded, NULL);
 }
 
 static void
